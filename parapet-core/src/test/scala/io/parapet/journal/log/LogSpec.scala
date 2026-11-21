@@ -49,8 +49,9 @@ class LogSpec extends AnyFunSuite:
       recoveryMode: RecoveryMode = RecoveryMode.Repair,
       version: Int = 2,
       durability: JournalDurability = JournalDurability.ProcessCrash,
-      maxEntrySize: Int = Int.MaxValue
-  ) extends Log[Int, Int, Int, Int](Config(dir, limit, durability, recoveryMode, maxEntrySize), clock):
+      maxEntrySize: Int = Int.MaxValue,
+      sealOnStart: Boolean = true
+  ) extends Log[Int, Int, Int, Int](Config(dir, limit, durability, recoveryMode, maxEntrySize, sealOnStart), clock):
     var lookups = List.empty[Int]
 
     protected def currentCodec: LogCodec[Int, Int, Int] = codecs(version)
@@ -68,11 +69,11 @@ class LogSpec extends AnyFunSuite:
     protected def entryCodec(version: Int): Codec[Int]  = appCodec(version)
     protected def footerCodec(version: Int): Codec[Int] = appCodec(version)
 
-    protected def emptyState                          = 0
-    protected def updateState(state: Int, entry: Int) = state + entry
-    protected def createHeader(state: Int)            = state
-    protected def createFooter(state: Int)            = state
-    protected def fileName(state: Int)                = s"segment-$state"
+    protected def emptyState                            = 0
+    protected def updateState(state: Int, entry: Int)   = state + entry
+    protected def createHeader(state: Int)              = state
+    protected def createFooter(state: Int)              = state
+    protected def fileName(segmentId: Long, state: Int) = s"segment-$state"
 
   private def channel(bytes: Array[Byte], maxReadSize: Int = Int.MaxValue): SeekableByteChannel =
     new InMemorySeekableByteChannel(bytes, maxReadSize)
@@ -389,6 +390,23 @@ class LogSpec extends AnyFunSuite:
     }
   }
 
+  test("fileName receives the segment ID, so segments with the same state can have distinct names") {
+    class IdNamedLog(dir: Path) extends TestLog(dir, 1L):
+      override protected def fileName(segmentId: Long, state: Int) = s"$segmentId-$state"
+    withDirectory { dir =>
+      val log = new IdNamedLog(dir)
+      log.init()
+      try List(10, 10, 10).foreach(log.append(_).get)
+      finally log.close()
+      // Recovery names the segment it seals the same way.
+      val reopened = new IdNamedLog(dir)
+      try reopened.init().get.action shouldBe RecoveryAction.Sealed(2L, dir.resolve("2-10.jrl"))
+      finally reopened.close()
+      for name <- List("0-10.jrl", "1-10.jrl", "2-10.jrl") do
+        reopened.readSegment(dir.resolve(name)).get.entries shouldBe List(10)
+    }
+  }
+
   test("sync and close keep appended entries under both durabilities") {
     for durability <- List(JournalDurability.HostCrash, JournalDurability.ProcessCrash) do
       withDirectory { dir =>
@@ -406,10 +424,71 @@ class LogSpec extends AnyFunSuite:
       }
   }
 
-  test("append, sync, readActive, readFooters and truncate require an initialized log") {
+  test("release closes the open file, the next append opens it again after its last entry, and close is clean") {
+    for durability <- List(JournalDurability.HostCrash, JournalDurability.ProcessCrash) do
+      withDirectory { dir =>
+        val log = new TestLog(dir, durability = durability)
+        log.init()
+        try
+          // Before the first append, the open file is empty.
+          log.release().get
+          log.append(10).get
+          log.release().get
+          // Already released, and nothing to force.
+          log.release().get
+          log.sync().get
+          log.readActive() shouldBe List(10)
+          log.append(20).get
+          log.readActive() shouldBe List(10, 20)
+          log.release().get
+          Files.exists(dir.resolve("running")) shouldBe true
+        finally log.close()
+        Files.exists(dir.resolve("running")) shouldBe false
+        val reopened = new TestLog(dir, durability = durability)
+        try
+          val report = reopened.init()
+          report.get.cleanStop shouldBe true
+          sealedSegment(report).entries shouldBe List(10, 20)
+        finally reopened.close()
+      }
+  }
+
+  test("a released log keeps its running marker, so a crash while released is an unclean stop") {
+    withDirectory { dir =>
+      val log = new TestLog(dir)
+      log.init()
+      log.append(10).get
+      log.release().get
+      // The run stops here without a close, as a crash leaves it.
+      val reopened = new TestLog(dir)
+      try
+        val report = reopened.init()
+        report.get.cleanStop shouldBe false
+        sealedSegment(report).entries shouldBe List(10)
+      finally reopened.close()
+    }
+  }
+
+  test("an append after release that does not fit seals the released segment and starts the next") {
+    withDirectory { dir =>
+      // With a limit of one byte, the second entry starts a new segment.
+      val log = new TestLog(dir, 1L)
+      log.init()
+      try
+        log.append(10).get
+        log.release().get
+        log.append(20).get
+        log.readSegment(dir.resolve("segment-10.jrl")).get.entries shouldBe List(10)
+        log.readActive() shouldBe List(20)
+      finally log.close()
+    }
+  }
+
+  test("append, sync, release, readActive, readFooters and truncate require an initialized log") {
     val log = new TestLog()
     log.append(10).failed.get shouldBe an[IllegalArgumentException]
     log.sync().failed.get shouldBe an[IllegalArgumentException]
+    log.release().failed.get shouldBe an[IllegalArgumentException]
     intercept[IllegalArgumentException](log.readActive())
     intercept[IllegalArgumentException](log.readFooters())
     intercept[IllegalArgumentException](log.truncate(_ => false))
@@ -618,6 +697,87 @@ class LogSpec extends AnyFunSuite:
         reopened.append(50).get
         reopened.readSegment(dir.resolve("segment-40.jrl")).get.id shouldBe 1L
       finally reopened.close()
+    }
+  }
+
+  test("with sealOnStart false, init continues a cleanly closed open file after its last entry") {
+    for durability <- List(JournalDurability.HostCrash, JournalDurability.ProcessCrash) do
+      withDirectory { dir =>
+        val clock = new Clock.Mock(100.millis)
+        val first = new TestLog(dir, clock = clock, durability = durability, sealOnStart = false)
+        first.init() shouldBe None
+        first.append(10).get
+        first.append(20).get
+        first.close()
+        clock.update(500.millis)
+        val continued = new TestLog(dir, clock = clock, durability = durability, sealOnStart = false)
+        try
+          val report = continued.init().get
+          report.cleanStop shouldBe true
+          report.action shouldBe RecoveryAction.Continued(0L)
+          continued.readFooters() shouldBe Nil
+          continued.readActive() shouldBe List(10, 20)
+          continued.append(30).get
+          continued.readActive() shouldBe List(10, 20, 30)
+        finally continued.close()
+        // The header, the creation time and the state are those of the first run.
+        val sealing = new TestLog(dir, durability = durability)
+        try
+          val segment = sealedSegment(sealing.init())
+          segment.id shouldBe 0L
+          segment.header shouldBe 10
+          segment.entries shouldBe List(10, 20, 30)
+          segment.footer shouldBe 60
+          segment.createdAtMillis shouldBe 100L
+        finally sealing.close()
+      }
+  }
+
+  test("with sealOnStart false, init continues the entries a crash left intact and reports an unclean stop") {
+    withDirectory { dir =>
+      val data = fixture(version = 2, id = 4L)
+      val open = data.bytes.take(data.footerStart)
+      crashedRun(dir, open)
+      val failMode = new TestLog(dir, recoveryMode = RecoveryMode.Fail, sealOnStart = false)
+      try intercept[UncleanStopException](failMode.init())
+      finally failMode.close()
+      Files.readAllBytes(dir.resolve("open")).toVector shouldBe open.toVector
+      val log = new TestLog(dir, sealOnStart = false)
+      try
+        val report = log.init().get
+        report.cleanStop shouldBe false
+        report.action shouldBe RecoveryAction.Continued(4L)
+        log.readActive() shouldBe List(10, 20, 30)
+        log.append(40).get
+      finally log.close()
+      val sealing = new TestLog(dir)
+      try
+        val segment = sealedSegment(sealing.init())
+        segment.id shouldBe 4L
+        segment.entries shouldBe List(10, 20, 30, 40)
+        segment.createdAtMillis shouldBe 100L
+      finally sealing.close()
+    }
+  }
+
+  test("with sealOnStart false, init seals an open file with damage, another codec version or a complete footer") {
+    val current = fixture(version = 2, id = 0L)
+    val old     = fixture(version = 1, id = 0L)
+    for open <- List(current.bytes.take(current.footerStart + 5), old.bytes.take(old.footerStart), current.bytes) do
+      withDirectory { dir =>
+        crashedRun(dir, open)
+        val log = new TestLog(dir, sealOnStart = false)
+        try
+          sealedSegment(log.init()).entries shouldBe List(10, 20, 30)
+          log.readActive() shouldBe Nil
+        finally log.close()
+      }
+    // An open file without entries is deleted.
+    withDirectory { dir =>
+      crashedRun(dir, current.bytes.take(current.headerLength))
+      val log = new TestLog(dir, sealOnStart = false)
+      try log.init().get.action shouldBe RecoveryAction.Discarded
+      finally log.close()
     }
   }
 
@@ -1169,7 +1329,7 @@ class LogSpec extends AnyFunSuite:
     withDirectory { dir =>
       crashedRun(dir, original)
       val log = new TestLog(dir):
-        override protected def fileName(state: Int) = "../escape"
+        override protected def fileName(segmentId: Long, state: Int) = "../escape"
       try intercept[IllegalArgumentException](log.init())
       finally log.close()
       Files.readAllBytes(dir.resolve("open")).toVector shouldBe original.toVector
