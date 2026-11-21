@@ -24,7 +24,12 @@ final class DeliveryJournal[F[_]] private (
 
   private val recorder = Recorder[F, JournalDraft](
     new DeliverySink[F](store),
-    Recorder.Config(startId = startSeq, batchSize = config.batchSize, writeMode = config.writeMode)
+    Recorder.Config(
+      startId = startSeq,
+      batchSize = config.batchSize,
+      writeMode = config.writeMode,
+      flushInterval = config.flushInterval
+    )
   )
 
   /** Establishes the delivery's global position and admits it under the configured write mode.

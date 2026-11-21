@@ -3,7 +3,9 @@ package io.parapet.journal
 import io.parapet.effect.Monad.*
 import io.parapet.effect.{Deferred, Effect}
 
-import java.util.concurrent.LinkedBlockingQueue
+import java.util.concurrent.{LinkedBlockingQueue, TimeUnit}
+import scala.annotation.tailrec
+import scala.concurrent.duration.{Duration, FiniteDuration}
 
 import Recorder.*
 
@@ -215,16 +217,24 @@ final class Recorder[F[_], A] private (
       case Stop => effect.delay(completeClose())
     }
 
-  /** Waits for the next writer command.
+  /** Waits for the next writer command. With a flush interval, the wait ends after the interval; the writer then
+    * requests the write of the active batch when it holds values, and waits again.
     *
     * A returned write request remains covered by terminal failure handling if the writer subsequently exits.
     */
+  @tailrec
   private def takeWork(): Work =
-    val work = queue.take()
+    val work = config.flushInterval match
+      case None           => queue.take()
+      case Some(interval) => queue.poll(interval.toNanos, TimeUnit.NANOSECONDS)
     work match
-      case Write(batch) => lock.synchronized { inFlight = batch }
-      case Stop         => ()
-    work
+      case null =>
+        lock.synchronized(if active.size > 0 then requestWriteLocked(active))
+        takeWork()
+      case Write(batch) =>
+        lock.synchronized { inFlight = batch }
+        work
+      case Stop => work
 
   /** Marks `batch` durable and releases every operation waiting for its publication. */
   private def completeWrite(batch: Batch): Unit =
@@ -347,17 +357,32 @@ object Recorder:
 
   /** Controls when [[Recorder.admit]] returns. */
   enum WriteMode:
-    /** `admit` returns once the value is admitted, possibly before it is durable. */
+    /** `admit` returns once the value is admitted, possibly before it is durable. The value's batch is written when it
+      * is full, flushed or closed, or once the writer has waited [[Config.flushInterval]] for work.
+      */
     case Buffered
 
     /** `admit` waits until the value and every earlier admission are durable. */
     case WriteAhead
 
-  /** Recorder identifier, buffering and write-mode configuration. */
-  final case class Config(startId: Long, batchSize: Int, writeMode: WriteMode)
+  /** Recorder identifier, buffering and write-mode configuration.
+    *
+    * With a `flushInterval`, a writer that has waited that long for work writes the active batch when it holds values,
+    * without waiting for it to fill. It matters only after the writer has been idle that long, so under load batches
+    * are still written when full. None: a batch is written only when it is full, flushed or closed.
+    */
+  final case class Config(
+      startId: Long,
+      batchSize: Int,
+      writeMode: WriteMode,
+      flushInterval: Option[FiniteDuration]
+  )
 
   /** Creates a recorder whose first assigned identifier is `config.startId + 1`. */
   def apply[F[_], A](sink: Sink[F, A], config: Config)(using Effect[F]): Recorder[F, A] =
     require(config.startId >= 0, s"recorder startId must be >= 0, got ${config.startId}")
     require(config.batchSize > 0, s"recorder batchSize must be > 0, got ${config.batchSize}")
+    config.flushInterval.foreach { interval =>
+      require(interval > Duration.Zero, s"recorder flushInterval must be > 0, got $interval")
+    }
     new Recorder[F, A](sink, config)

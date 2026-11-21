@@ -222,8 +222,9 @@ class DeliveryJournalIntgSpec extends AnyFunSuite:
     def closeCount: Int = closes.get()
 
   test("buffered mode may return before a partial batch is durable") {
-    val store  = new ControlledStore(gateFirst = false)
-    val active = fresh(store, JournalConfig.default.copy(batchSize = 4))
+    val store = new ControlledStore(gateFirst = false)
+    // Without an interval, the partial batch stays buffered until flush.
+    val active = fresh(store, JournalConfig.default.copy(batchSize = 4, flushInterval = None))
 
     try
       active.journal.admit(draft(1L)).run() shouldBe 1L
@@ -336,8 +337,9 @@ class DeliveryJournalIntgSpec extends AnyFunSuite:
   test("truncate publishes the buffered tail before discarding covered segments") {
     val dir = Files.createTempDirectory("recorder-truncate")
     // With a limit of one byte every entry seals the one before it, and truncate deletes sealed segments only.
-    val store  = new JournalStoreLocal[ParIO](JournalStoreLocal.Config(dir, maxSegmentBytes = 1L))
-    val active = fresh(store, JournalConfig(batchSize = 4))
+    val store = new JournalStoreLocal[ParIO](JournalStoreLocal.Config(dir, maxSegmentBytes = 1L))
+    // Without an interval, the tail stays buffered until truncate flushes it.
+    val active = fresh(store, JournalConfig(batchSize = 4, flushInterval = None))
 
     try
       active.journal.admit(draft(1L)).run() shouldBe 1L
@@ -355,9 +357,10 @@ class DeliveryJournalIntgSpec extends AnyFunSuite:
   }
 
   test("truncate does not reach the store when flushing the buffered tail fails") {
-    val boom       = new RuntimeException("disk full")
-    val store      = new ControlledStore(firstResult = Left(boom))
-    val active     = fresh(store, JournalConfig(batchSize = 4))
+    val boom  = new RuntimeException("disk full")
+    val store = new ControlledStore(firstResult = Left(boom))
+    // Without an interval, the first append the store sees is the one truncate's flush requests.
+    val active     = fresh(store, JournalConfig(batchSize = 4, flushInterval = None))
     var truncation = Option.empty[Running[Unit]]
 
     try
@@ -433,8 +436,9 @@ class DeliveryJournalIntgSpec extends AnyFunSuite:
   }
 
   test("sequence exhaustion rejects overflow without losing the final valid position") {
-    val store  = new ControlledStore(gateFirst = false)
-    val active = resume(store, Long.MaxValue - 1L, JournalConfig(batchSize = 4))
+    val store = new ControlledStore(gateFirst = false)
+    // Without an interval, the final position stays buffered until flush.
+    val active = resume(store, Long.MaxValue - 1L, JournalConfig(batchSize = 4, flushInterval = None))
 
     try
       active.journal.admit(draft(1L)).run() shouldBe Long.MaxValue

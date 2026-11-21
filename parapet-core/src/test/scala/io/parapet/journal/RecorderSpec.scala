@@ -7,6 +7,7 @@ import org.scalatest.matchers.should.Matchers.*
 
 import java.util.concurrent.atomic.AtomicReference
 import java.util.concurrent.{ConcurrentHashMap, CopyOnWriteArrayList, CountDownLatch, CyclicBarrier, TimeUnit}
+import scala.concurrent.duration.*
 import scala.jdk.CollectionConverters.*
 import scala.util.{Failure, Success, Try}
 
@@ -55,9 +56,10 @@ class RecorderSpec extends AnyFunSuite:
       batchSize: Int,
       sink: Sink[TestIO, String],
       startId: Long = 0L,
-      writeMode: WriteMode = WriteMode.Buffered
+      writeMode: WriteMode = WriteMode.Buffered,
+      flushInterval: Option[FiniteDuration] = None
   ): Recorder[TestIO, String] =
-    Recorder(sink, Config(startId = startId, batchSize = batchSize, writeMode = writeMode))
+    Recorder(sink, Config(startId, batchSize, writeMode, flushInterval))
 
   private def startThread[A](name: String)(body: => A): Running[A] =
     val result = new AtomicReference[Try[A]]()
@@ -160,6 +162,47 @@ class RecorderSpec extends AnyFunSuite:
 
       sink.appended shouldBe Vector(Vector(Entry(1L, "a"), Entry(2L, "b"), Entry(3L, "c")))
     finally stop((admitting ++ writer.toVector)*)
+  }
+
+  test("with a flush interval, a buffered batch that does not fill is written once the writer has waited that long") {
+    val sink   = new RecordingSink
+    val target = recorder(batchSize = 4, sink = sink, flushInterval = Some(20.millis))
+
+    // Admitted before the writer starts, so its first wait ends with both in the active batch.
+    target.admit("a").unsafeRun() shouldBe 1L
+    target.admit("b").unsafeRun() shouldBe 2L
+    val writer = startWriter(target)
+
+    try
+      awaitCondition("the partial batch was not written")(sink.appended.nonEmpty)
+      sink.appended shouldBe Vector(Vector(Entry(1L, "a"), Entry(2L, "b")))
+
+      target.admit("c").unsafeRun() shouldBe 3L
+      awaitCondition("the next partial batch was not written")(sink.appended.size == 2)
+      sink.appended(1) shouldBe Vector(Entry(3L, "c"))
+
+      // Waits that end with an empty active batch write nothing.
+      Thread.sleep(100L)
+      sink.appended.size shouldBe 2
+      target.close().unsafeRun()
+      awaitResult(writer, "writer").get
+      sink.appended.size shouldBe 2
+    finally stop(writer)
+  }
+
+  test("with a flush interval, a full batch is still written when it fills") {
+    val sink   = new RecordingSink
+    val target = recorder(batchSize = 2, sink = sink, flushInterval = Some(1.hour))
+    val writer = startWriter(target)
+
+    try
+      target.admit("a").unsafeRun() shouldBe 1L
+      target.admit("b").unsafeRun() shouldBe 2L
+      awaitCondition("the full batch was not written")(sink.appended.nonEmpty)
+      sink.appended shouldBe Vector(Vector(Entry(1L, "a"), Entry(2L, "b")))
+      target.close().unsafeRun()
+      awaitResult(writer, "writer").get
+    finally stop(writer)
   }
 
   test("flush publishes the current partial batch and waits for the writer") {
@@ -367,9 +410,15 @@ class RecorderSpec extends AnyFunSuite:
     finally stop(writer)
   }
 
-  test("construction rejects an invalid starting identifier or batch size") {
+  test("construction rejects an invalid starting identifier, batch size or flush interval") {
     val sink = new RecordingSink
 
     an[IllegalArgumentException] should be thrownBy recorder(batchSize = 1, sink = sink, startId = -1L)
     an[IllegalArgumentException] should be thrownBy recorder(batchSize = 0, sink = sink)
+    an[IllegalArgumentException] should be thrownBy recorder(batchSize = 1, sink = sink, flushInterval = Some(0.millis))
+    an[IllegalArgumentException] should be thrownBy recorder(
+      batchSize = 1,
+      sink = sink,
+      flushInterval = Some(-1.millis)
+    )
   }
