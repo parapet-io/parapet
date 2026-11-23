@@ -171,9 +171,8 @@ trait ParApp[F[_]] extends FlowSyntax[F]:
           _                 <- context.boot(ps.toList :+ deadLetterProcess, interp)
           _                 <- scheduler.start
         yield ()
-      supervisedApplication = context.deliveryJournal match
-        case None          => application
-        case Some(journal) => parallel.par(Seq(application, journal.runWriter))
+      writers               = context.deliveryJournal.map(_.runWriter).toSeq ++ context.effectJournal.map(_.runWriter)
+      supervisedApplication = if writers.isEmpty then application else parallel.par(application +: writers)
       _ <- supervisedApplication
     yield ()
 

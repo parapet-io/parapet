@@ -78,8 +78,10 @@ object Dsl:
   /** Races `first` against `second` and returns whichever wins, cancelling the loser. */
   final case class Race[F[_], G[_], A, B](first: Free[G, A], second: Free[G, B]) extends FlowOp[F, Either[A, B]]
 
-  /** Suspends a side-effecting computation in the underlying effect type `F`. */
-  final case class Suspend[F[_], G[_], A](thunk: () => F[A]) extends FlowOp[F, A]
+  /** Suspends a side-effecting computation in the underlying effect type `F`. In a replayable process with the journal
+    * on, its outcome is recorded, its value encoded with `codec`; without a codec it cannot be recorded.
+    */
+  final case class Suspend[F[_], G[_], A](thunk: () => F[A], codec: Option[parapet.Codec[A]]) extends FlowOp[F, A]
 
   /** Defers construction of a [[DslF]] sub-program until execution time. */
   final case class SuspendF[F[_], G[_], A](thunk: () => Free[G, A]) extends FlowOp[F, A]
@@ -426,9 +428,12 @@ object Dsl:
       *
       * Prefer [[eval]] for plain (non-`F`) side effects; reserve `suspend` for cases where you genuinely need to lift
       * an existing `F[A]`.
+      *
+      * In a replayable process with the journal on, the outcome is recorded, and the value is encoded with the
+      * `Codec[A]` in scope. Without one the operation fails with a recovery contract violation before it runs.
       */
-    def suspend[A](thunk: => F[A]): Free[C, A] =
-      Free.inject[[x] =>> FlowOp[F, x], C, A](Suspend[F, C, A](() => thunk))
+    def suspend[A](thunk: => F[A])(using codec: parapet.CodecAvailability[A]): Free[C, A] =
+      Free.inject[[x] =>> FlowOp[F, x], C, A](Suspend[F, C, A](() => thunk, codec.toOption))
 
     /** Suspends a pure but lazy computation. The thunk is evaluated when the DSL program is interpreted, not when the
       * program value is constructed.

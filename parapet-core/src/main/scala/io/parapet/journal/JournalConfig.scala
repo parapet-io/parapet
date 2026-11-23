@@ -11,7 +11,7 @@ enum JournalDurability:
   /** Append completes when the operating system has accepted the bytes into its page cache. */
   case ProcessCrash
 
-/** Tuning for [[DeliveryJournal]].
+/** Tuning for [[DeliveryJournal]] and [[effect.EffectJournal]], which share every setting.
   *
   * @param enabled
   *   whether deliveries are recorded to the journal; off by default.
@@ -31,7 +31,10 @@ enum JournalDurability:
   * @param maxSegmentBytes
   *   target size at which the active journal file is sealed and rotated.
   * @param maxEntryBytes
-  *   maximum encoded size accepted for one delivery.
+  *   maximum encoded size accepted for one delivery, and for one recorded effect outcome.
+  * @param maxOpenLogs
+  *   how many effect logs may hold an open file at a time, 100 by default; the others release theirs and open it again
+  *   on their next write.
   */
 final case class JournalConfig(
     enabled: Boolean = false,
@@ -41,11 +44,14 @@ final case class JournalConfig(
     flushInterval: Option[FiniteDuration] = Some(JournalConfig.DefaultFlushInterval),
     durability: JournalDurability = JournalDurability.HostCrash,
     maxSegmentBytes: Long = JournalStoreLocal.DefaultMaxSegmentBytes,
-    maxEntryBytes: Int = JournalStoreLocal.DefaultMaxEntryBytes
+    maxEntryBytes: Int = JournalStoreLocal.DefaultMaxEntryBytes,
+    maxOpenLogs: Int = JournalConfig.DefaultMaxOpenLogs
 )
 
 object JournalConfig:
   val DefaultBatchSize: Int = 1024
+
+  val DefaultMaxOpenLogs: Int = 100
 
   val DefaultFlushInterval: FiniteDuration = FiniteDuration(1L, TimeUnit.SECONDS)
 

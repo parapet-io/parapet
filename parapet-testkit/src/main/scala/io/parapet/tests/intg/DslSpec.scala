@@ -329,7 +329,7 @@ abstract class DslSpec[F[_]] extends AnyWordSpec with IntegrationSpec[F] {
           for {
             res <- race(longRunningTask, eval("now"))
             _   <- res match {
-              case Left(_)  => suspend(ct.raiseError(new RuntimeException("longRunningTask should be canceled")))
+              case Left(_)  => suspend[Unit](ct.raiseError(new RuntimeException("longRunningTask should be canceled")))
               case Right(_) => eval(eventStore.add(ref, Request("end")))
             }
           } yield ()

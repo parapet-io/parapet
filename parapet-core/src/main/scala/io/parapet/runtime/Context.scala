@@ -6,6 +6,7 @@ import io.parapet.effect.Queue.ChannelType
 import io.parapet.effect.*
 import io.parapet.exceptions.UnknownProcessException
 import io.parapet.journal.*
+import io.parapet.journal.effect.{EffectEntry, EffectJournal, EffectStore}
 import io.parapet.runtime.Context.*
 import io.parapet.runtime.DslInterpreter.Interpreter
 import io.parapet.runtime.Scheduler.{Deliver, SubmissionResult, Task, TaskQueue}
@@ -36,7 +37,8 @@ class Context[F[_]](
     config: ParConfig,
     val eventTransformers: EventTransformers,
     private[parapet] val snapshotManager: Option[SnapshotManager[F]],
-    private[parapet] val deliveryJournal: Option[DeliveryJournal[F]]
+    private[parapet] val deliveryJournal: Option[DeliveryJournal[F]],
+    private[parapet] val effectJournal: Option[EffectJournal[F]]
 )(using effect: Effect[F]):
   self =>
 
@@ -83,6 +85,23 @@ class Context[F[_]](
   private[parapet] def admit(draft: JournalDraft): F[Long] =
     deliveryJournal.fold(effect.raiseError[Long](new IllegalStateException("journal is not enabled")))(_.admit(draft))
 
+  /** Admits a recorded effect outcome of `process` to the effect journal. Only valid when journalling is on (the caller
+    * reaches this only for an operation recorded under a journaled delivery).
+    */
+  private[parapet] def admitEffect(process: ProcessRef.Unknown, entry: EffectEntry): F[Unit] =
+    effectJournal.fold(effect.raiseError[Unit](new IllegalStateException("journal is not enabled")))(
+      _.admit(process, entry)
+    )
+
+  /** The largest encoded effect record the effect journal accepts. */
+  private[parapet] def maxEffectEntryBytes: Int = config.journal.maxEntryBytes
+
+  /** How the code of `state` treats recorded operations outside a journaled delivery: they are refused in a replayable
+    * process while the journal is on, and not recorded otherwise.
+    */
+  private[parapet] def recordingOutsideDelivery(state: ProcessState[F]): Recording =
+    if journalEnabled && state.replayable then Recording.Refused else Recording.Off
+
   /** Encode lazily before the recorder can assign a delivery sequence. */
   private[parapet] def encodeEvent[A <: Event](event: A, codec: Codec[A]): F[Array[Byte]] =
     effect.suspend {
@@ -91,9 +110,12 @@ class Context[F[_]](
         case Failure(error)   => effect.raiseError(error)
     }
 
-  /** Stops the journal, publishing any buffered tail. No-op when the journal is off. */
+  /** Stops the journals, publishing any buffered tail: the effect journal first, so a crash between the two leaves
+    * outcomes without their delivery, which replay never reads, and not deliveries without their outcomes. No-op when
+    * the journal is off.
+    */
   def stopJournal: F[Unit] =
-    deliveryJournal.fold(effect.pure(()))(_.close())
+    effect.guarantee(effectJournal.fold(effect.pure(()))(_.close()))(deliveryJournal.fold(effect.pure(()))(_.close()))
 
   /** Recorded deliveries with `seq > afterSeq` in ascending order, or empty when the journal is off. */
   def readJournal(afterSeq: Long): F[Vector[JournalEntry]] =
@@ -256,6 +278,9 @@ class Context[F[_]](
   /** Durable journal delivery-sequence high-water, if any; seeds the delivery counter at boot. */
   private[parapet] def journalMaxSeq: F[Option[Long]] = deliveryJournal.fold(effect.pure(Option.empty[Long]))(_.maxSeq)
 
+  /** The highest delivery `seq` in any effect log, if any; it also seeds the delivery counter at boot. */
+  private[parapet] def effectsMaxSeq: F[Option[Long]] = effectJournal.fold(effect.pure(Option.empty[Long]))(_.maxSeq)
+
   /** Durable journal envelope-id high-water, if any. */
   private[parapet] def journalMaxEnvelopeId: F[Option[Long]] =
     deliveryJournal.fold(effect.pure(Option.empty[Long]))(_.maxEnvelopeId)
@@ -302,7 +327,7 @@ object Context:
       eventTransformers: EventTransformers,
       snapshotStorage: Option[SnapshotStorage[F]] = None,
       journalStorage: Option[JournalStore[F]] = None
-  )(using effect: Effect[F]): F[Context[F]] =
+  )(using effect: Effect[F], parallel: Parallel[F]): F[Context[F]] =
     for
       snapshots <- buildWithStorage(config.snapshot.enabled, snapshotStorage, "snapshotting")(
         SnapshotManager[F](_, Clock(), config.snapshot.queueCapacity)
@@ -311,7 +336,14 @@ object Context:
       deliveryJournal <- buildWithStorage(config.journal.enabled, journalStorage, "journal")(store =>
         store.open().map(_ => DeliveryJournal.fresh(store, config.journal))
       )
-    yield new Context[F](config, eventTransformers, snapshots, deliveryJournal)
+      // The effect logs are local files under the journal's data directory, whatever the delivery store is. The effect
+      // journal closes its store when it stops.
+      effectJournal <-
+        if !config.journal.enabled then effect.pure(None)
+        else
+          val store = new EffectStore[F](config.journal)
+          store.open().map(_ => Some(new EffectJournal[F](store, config.journal)))
+    yield new Context[F](config, eventTransformers, snapshots, deliveryJournal, effectJournal)
 
   private def buildWithStorage[F[_], S, M](enabled: Boolean, storage: Option[S], name: String)(
       build: S => F[M]

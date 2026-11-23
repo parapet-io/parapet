@@ -7,7 +7,7 @@ import io.parapet.effect.Effect
 import io.parapet.fault.Fault
 import io.parapet.runtime.Context.ProcessState
 import io.parapet.runtime.DslInterpreter.Interpreter
-import io.parapet.runtime.Scope
+import io.parapet.runtime.{Recording, Scope}
 
 import scala.util.Random
 
@@ -55,5 +55,10 @@ final class FaultInjector[F[_]](inner: Interpreter[F], policy: FaultPolicy[F], s
   def interpret(sender: ProcessRef.Unknown, target: ProcessRef.Unknown, scope: Scope): Op ~> F =
     faulty(sender)(inner.interpret(sender, target, scope))
 
-  def interpret(sender: ProcessRef.Unknown, processState: ProcessState[F], scope: Scope): Op ~> F =
-    faulty(sender)(inner.interpret(sender, processState, scope))
+  def interpret(
+      sender: ProcessRef.Unknown,
+      processState: ProcessState[F],
+      scope: Scope,
+      recording: Recording
+  ): Op ~> F =
+    faulty(sender)(inner.interpret(sender, processState, scope, recording))

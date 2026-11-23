@@ -9,6 +9,7 @@ import io.parapet.effect.Queue.ChannelType
 import io.parapet.effect.{Effect, Outcome, Parallel, Queue}
 import io.parapet.exceptions.*
 import io.parapet.journal.JournalDraft
+import io.parapet.journal.effect.EffectKey
 import io.parapet.runtime.Context.ProcessState
 import io.parapet.runtime.DslInterpreter.Interpreter
 import io.parapet.runtime.Scheduler.*
@@ -452,7 +453,7 @@ object Scheduler:
               case Some(task: Deliver[F]) =>
                 if task.envelope.event.isInstanceOf[Scheduler.Inbox.type] then step(remaining)
                 else
-                  onConsume(processState, task.envelope) >> deliver(processState, task) >>
+                  onConsume(processState, task.envelope).flatMap(deliver(processState, task, _)) >>
                     processState.hasOffloads.flatMap {
                       case true  => waitForCompletion(task, processState)
                       case false => maybeSnapshot(processState, drained = false) >> step(remaining - 1)
@@ -467,9 +468,10 @@ object Scheduler:
 
       /** Runs at the consume point, before the handler. For a journalled delivery it admits the record write-ahead (the
         * recorder assigns the delivery `seq`); a snapshot-tracked but unjournalled delivery instead draws a position.
-        * The resulting `seq` stamps the snapshot cadence tracker.
+        * The resulting `seq` stamps the snapshot cadence tracker. Returns how the handler treats recorded operations:
+        * those of a journalled delivery are recorded under its `seq`.
         */
-      private def onConsume(processState: ProcessState[F], envelope: Envelope): F[Unit] =
+      private def onConsume(processState: ProcessState[F], envelope: Envelope): F[Recording] =
         val event            = envelope.event
         val snapEnabled      = snapshotting(processState)
         val journalCandidate =
@@ -480,15 +482,20 @@ object Scheduler:
 
         if journalCandidate then
           processState.process.eventCodec match
-            case Some(codec) => journalAdmit(envelope, codec).flatMap(onDelivered)
-            case None        =>
+            case Some(codec) =>
+              journalAdmit(envelope, codec).flatMap { seq =>
+                onDelivered(seq) >> effect.pure(Recording.Branch(EffectKey(seq, Nil)))
+              }
+            case None =>
               effect.raiseError(
                 new IllegalStateException(
                   s"replayable process ${processState.process.ref} does not provide an event codec"
                 )
               )
-        else if snapEnabled then context.nextSeq().flatMap(onDelivered)
-        else effect.pure(())
+        else
+          val recording = context.recordingOutsideDelivery(processState)
+          if snapEnabled then context.nextSeq().flatMap(onDelivered) >> effect.pure(recording)
+          else effect.pure(recording)
 
       private def journalAdmit[A <: Event](envelope: Envelope, codec: Codec[A]): F[Long] =
         // onConsume checked that the receiver handles this non-system event. The cast reconnects that fact after the
@@ -536,7 +543,7 @@ object Scheduler:
       private def snapshotting(processState: ProcessState[F]): Boolean =
         context.snapshotEnabled && processState.snapshotable
 
-      private def deliver(processState: ProcessState[F], task: Deliver[F]): F[Unit] =
+      private def deliver(processState: ProcessState[F], task: Deliver[F], recording: Recording): F[Unit] =
         val envelope      = task.envelope
         val process       = processState.process
         val event         = envelope.event
@@ -580,7 +587,7 @@ object Scheduler:
                       for
                         flow    <- effect.delay(process(event))
                         effect0 <- effect.pure(
-                          flow.foldMap(interpreter.interpret(sender, processState, deliveryScope))
+                          flow.foldMap(interpreter.interpret(sender, processState, deliveryScope, recording))
                         )
                         _ <- runEffect(
                           effect0,
@@ -754,16 +761,18 @@ object Scheduler:
     )(using effect: Effect[F], flowOps: FlowOps[F, [x] =>> Dsl[F, x]]): F[Unit] =
       flowOps
         .send(sender, event, receiver.process.ref.asInstanceOf[ProcessRef[Event]])
-        .foldMap(interpreter.interpret(sender, receiver, scope))
+        // The program is one send, which records nothing.
+        .foldMap(interpreter.interpret(sender, receiver, scope, Recording.Off))
 
     private def deliverStopEvent[F[_]](
         sender: ProcessRef.Unknown,
         processState: ProcessState[F],
         interpreter: Interpreter[F],
-        scope: Scope
+        scope: Scope,
+        recording: Recording
     )(using effect: Effect[F]): F[Unit] =
       if processState.process.canHandle(Stop) then
-        processState.process(Stop).foldMap(interpreter.interpret(sender, processState, scope))
+        processState.process(Stop).foldMap(interpreter.interpret(sender, processState, scope, recording))
       else effect.pure(())
 
     private def stopProcess[F[_]](
@@ -789,12 +798,22 @@ object Scheduler:
               case true =>
                 stopChildProcesses >>
                   processState.offloads.cancelAll >>
-                  Effect.observeOutcome(deliverStopEvent(sender, processState, interpreter, scope)).flatMap {
-                    case Outcome.Succeeded(()) => effect.pure(())
-                    case Outcome.Failed(error) => onError(receiver, error)
-                    case Outcome.Canceled()    =>
-                      logger.debug(s"process: '$receiver' canceled its stop handler")
-                  } >>
+                  Effect
+                    .observeOutcome(
+                      deliverStopEvent(
+                        sender,
+                        processState,
+                        interpreter,
+                        scope,
+                        context.recordingOutsideDelivery(processState)
+                      )
+                    )
+                    .flatMap {
+                      case Outcome.Succeeded(()) => effect.pure(())
+                      case Outcome.Failed(error) => onError(receiver, error)
+                      case Outcome.Canceled()    =>
+                        logger.debug(s"process: '$receiver' canceled its stop handler")
+                    } >>
                   logger.debug(s"process: '$receiver' has been stopped") >>
                   effect.pure(true)
               case false =>

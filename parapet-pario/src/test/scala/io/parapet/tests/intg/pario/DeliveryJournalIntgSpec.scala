@@ -276,7 +276,8 @@ class DeliveryJournalIntgSpec extends AnyFunSuite:
       io.parapet.ParConfig.default,
       io.parapet.runtime.EventTransformers.empty,
       None,
-      Some(active.journal)
+      Some(active.journal),
+      None
     )
     val calls = new AtomicInteger(0)
     val boom  = new IllegalArgumentException("cannot encode")

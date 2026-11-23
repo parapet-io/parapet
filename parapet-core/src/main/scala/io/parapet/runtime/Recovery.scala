@@ -4,6 +4,7 @@ import io.parapet.Event.{Initialize, Registered, Restored}
 import io.parapet.effect.Effect
 import io.parapet.effect.Monad.*
 import io.parapet.effect.Outcome
+import io.parapet.journal.effect.EffectKey
 import io.parapet.journal.{JournalEntry, RegisteredEventCodec}
 import io.parapet.runtime.DslInterpreter.Interpreter
 import io.parapet.runtime.{Context, Envelope, Scope}
@@ -23,13 +24,16 @@ final class Recovery[F[_]](context: Context[F], interpreter: Interpreter[F])(usi
   // tracks seq per process
   private val processSeqTracker = scala.collection.mutable.Map.empty[ProcessRef.Unknown, Long]
 
-  /** Advances the delivery-sequence and envelope-id counters past what the journal already holds. */
+  /** Advances the delivery-sequence and envelope-id counters past what the journals already hold. An effect log can
+    * hold a `seq` above every delivery, an orphan whose delivery was lost, and a new delivery must not get it again.
+    */
   def seedSequencers(): F[Unit] =
     for
-      maxSeq <- context.journalMaxSeq
-      maxId  <- context.journalMaxEnvelopeId
-      _      <- effect.delay {
-        maxSeq.foreach(context.continueSeqAfter)
+      deliveriesMax <- context.journalMaxSeq
+      effectsMax    <- context.effectsMaxSeq
+      maxId         <- context.journalMaxEnvelopeId
+      _             <- effect.delay {
+        (deliveriesMax ++ effectsMax).maxOption.foreach(context.continueSeqAfter)
         maxId.foreach(Envelope.continueIdAfter)
       }
     yield ()
@@ -105,7 +109,13 @@ final class Recovery[F[_]](context: Context[F], interpreter: Interpreter[F])(usi
           case false => effect.pure(())
           case true  =>
             runHandler(
-              state.process(event).foldMap(interpreter.interpret(ProcessRef.SystemRef, state, Scope.empty)).void
+              state
+                .process(event)
+                .foldMap(
+                  interpreter
+                    .interpret(ProcessRef.SystemRef, state, Scope.empty, context.recordingOutsideDelivery(state))
+                )
+                .void
             )
         }
 
@@ -158,8 +168,11 @@ final class Recovery[F[_]](context: Context[F], interpreter: Interpreter[F])(usi
               codec.decode(entry.event) match
                 case Failure(error) => effect.raiseError(error)
                 case Success(event) =>
-                  val scope = Scope.empty.put(Scope.Cause, entry.id)
-                  runHandler(state.process(event).foldMap(interpreter.interpret(entry.sender, state, scope)).void)
+                  val scope     = Scope.empty.put(Scope.Cause, entry.id)
+                  val recording = Recording.Branch(EffectKey(entry.seq, Nil))
+                  runHandler(
+                    state.process(event).foldMap(interpreter.interpret(entry.sender, state, scope, recording)).void
+                  )
 
   private def runHandler(program: => F[Unit]): F[Unit] =
     Effect.observeOutcome(effect.suspend(program)).flatMap {

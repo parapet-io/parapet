@@ -68,7 +68,7 @@ abstract class Log[E, Header, Footer, State](config: Config, clock: Clock = Cloc
   private var unsynced = false
   // The open file's channel is closed by release; the next append opens it again.
   private var released     = false
-  private val openFilePath = config.dataDir.resolve("open")
+  private val openFilePath = config.dataDir.resolve(OpenFileName)
   // Exists from init until a clean close: without it, a crash that leaves an undamaged open file, or none, would look
   // like a clean stop.
   private val runningFilePath = config.dataDir.resolve("running")
@@ -218,7 +218,8 @@ abstract class Log[E, Header, Footer, State](config: Config, clock: Clock = Cloc
   }
 
   /** Reads the entries of the active segment, in the order they were appended. They are the entries appended since the
-    * last seal: init seals what the previous run left, so right after init there are none.
+    * last seal. Right after init there are none, unless init continued the open file the previous run left (see
+    * [[Config.sealOnStart]]); then they include that file's entries.
     */
   final def readActive(): List[E] = {
     require(initialized, "log is not initialized")
@@ -641,4 +642,24 @@ object Log {
   )
 
   val SegmentExtension = ".jrl"
+
+  private val OpenFileName = "open"
+
+  /** Reads the header of the open file in `dataDir` without opening a Log there. None when there is no open file, or
+    * its first frame is cut short or fails its checksum, as a crash can leave it before the first entry is durable;
+    * init then finds no entry in it. Bytes a crash cannot produce throw, as they do in init. Must not run while a Log
+    * has the directory open.
+    */
+  def readOpenHeader[E, Header, Footer](
+      dataDir: Path,
+      codecs: Int => Option[LogCodec[E, Header, Footer]]
+  ): Option[Header] = {
+    val path = dataDir.resolve(OpenFileName)
+    if (!Files.exists(path)) None
+    else {
+      val channel = FileChannel.open(path, StandardOpenOption.READ)
+      try FrameReader(channel).read().toOption.map(frame => decodeHeader(frame, codecs)._1.header)
+      finally channel.close()
+    }
+  }
 }
