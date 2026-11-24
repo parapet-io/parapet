@@ -23,7 +23,8 @@ import scala.util.Try
   *
   * At most `maxOpenLogs` logs hold their open file at a time; writing to one more releases the least recently written,
   * which opens its file again on its next write. [[open]] runs before the journal's writer starts, [[append]] only on
-  * the writer, and [[close]] after the writer stopped, so the logs need no lock. [[maxSeq]] can be read at any time.
+  * the writer, and [[close]] after the writer stopped. Inside [[append]] only the writer uses the maps, and the fiber
+  * that writes a log touches only that log, so nothing needs a lock. [[maxSeq]] can be read at any time.
   *
   * After a failed append the store must not be used again, except to close it; nothing guards against it.
   */
@@ -73,8 +74,9 @@ final class EffectStore[F[_]](config: JournalConfig, clock: Clock = Clock())(usi
     }
 
   /** Writes a batch. It splits the batch by process, keeping the order of admission inside each, and checks that each
-    * log stays in delivery order. Then it writes the logs in groups of at most `maxOpenLogs`, and syncs each group's
-    * logs at the same time; it completes when the last sync returns. A failure is terminal.
+    * log stays in delivery order. Then it writes the logs in groups of at most `maxOpenLogs`: each log of a group is
+    * written and synced on a fiber of its own, all at the same time, and the group completes when the last of them
+    * returns. A failure is terminal.
     */
   def append(records: Vector[(ProcessRef.Unknown, EffectEntry)]): F[Unit] =
     effect.suspend {
@@ -125,48 +127,46 @@ final class EffectStore[F[_]](config: JournalConfig, clock: Clock = Clock())(usi
 
   private def write(group: Vector[Batch]): F[Unit] = {
 
-    val writeBatch   = (batch: Batch) => effect.start(append(batch.process, batch.entries))
-    val writeBatches = (batches: Vector[Batch]) =>
-      Monad.sequence(
-        batches
-          .map(writeBatch)
-          .map(fa =>
-            fa.flatMap(_.join.flatMap {
-              case Succeeded(value) => effect.pure(value)
-              case Failed(error)    => effect.raiseError(error)
-              case Canceled() => effect.raiseError(new CancellationException("effect log store has been canceled"))
-            })
-          )
-      )
-
+    // On the writer: the maps, and each eviction before the next file opens.
     val prepareLogs = (batches: Vector[Batch]) =>
-      effect.delay {
-        batches.foreach(b => getOrCreateLog(b.process))
-      }
+      effect.delay(batches.map(batch => getOrCreateLog(batch.process) -> batch))
 
-    val res = group
-      .sliding(config.maxOpenLogs)
-      .map { chunk =>
-        prepareLogs(chunk) >> writeBatches(chunk).flatMap(results =>
-          effect.delay(results.foreach { case AppendResult(process, lasSeq) =>
-            lastSeqs(process) = lasSeq
-            raiseHighest(lasSeq)
+    // Every fiber starts before any is joined, and all are joined before a failure is raised, so no fiber still
+    // writes when the store is closed.
+    val writeBatches = (prepared: Vector[(EffectLog, Batch)]) =>
+      Monad
+        .sequence(prepared.map((log, batch) => effect.start(append(log, batch))))
+        .flatMap(fibers => Monad.sequence(fibers.map(_.join)))
+        .flatMap(outcomes =>
+          Monad.sequence(outcomes.map[F[AppendResult]] {
+            case Succeeded(value) => effect.pure(value)
+            case Failed(error)    => effect.raiseError(error)
+            case Canceled()       => effect.raiseError(new CancellationException("effect log store has been canceled"))
           })
         )
+
+    val res = group
+      .sliding(config.maxOpenLogs, config.maxOpenLogs)
+      .map { chunk =>
+        prepareLogs(chunk)
+          .flatMap(writeBatches)
+          .flatMap(results =>
+            effect.delay(results.foreach { case AppendResult(process, lastSeq) =>
+              lastSeqs(process) = lastSeq
+              raiseHighest(lastSeq)
+            })
+          )
       }
       .toList
 
     Monad.sequenceDiscard(res)
   }
 
-  private def append(process: String, entries: Vector[EffectEntry]): F[AppendResult] = effect.delay {
-    val log = active.get(process)
-    require(log != null, s"log[${process}] is not active")
-    entries.foreach { entry =>
-      log.append(entry).get
-      log.sync().get
-    }
-    AppendResult(process, entries.last.key.deliverySeq)
+  /** Runs on a fiber of its own, so it touches only `log`: it appends the batch's records, then syncs once. */
+  private def append(log: EffectLog, batch: Batch): F[AppendResult] = effect.delay {
+    batch.entries.foreach(entry => log.append(entry).get)
+    log.sync().get
+    AppendResult(batch.process, batch.entries.last.key.deliverySeq)
   }
 
   private def getOrCreateLog(process: String): EffectLog =
@@ -197,7 +197,7 @@ object EffectStore:
   // TODO dedicated async pool for log blocking ops
 
   private case class Batch(process: String, entries: Vector[EffectEntry])
-  private case class AppendResult(process: String, lasSeq: Long)
+  private case class AppendResult(process: String, lastSeq: Long)
 
   /** A map in access order that holds at most `capacity` entries: a put past it removes the least recently put or read
     * entry and passes it to `onEvict`.
