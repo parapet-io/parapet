@@ -17,6 +17,11 @@ import scala.jdk.CollectionConverters.*
 import scala.util.Try
 
 import io.parapet.journal.effect.EffectStore.*
+import io.parapet.effect.Monad
+import io.parapet.effect.Outcome.Succeeded
+import io.parapet.effect.Outcome.Failed
+import io.parapet.effect.Outcome.Canceled
+import scala.concurrent.CancellationException
 
 //trait EffectStore[F[_]]:
 //  def
@@ -106,17 +111,17 @@ final class EffectStore[F[_]](config: JournalConfig, clock: Clock = Clock())(usi
     }
 
   /** The records of each process, in the order of admission; the processes in the order of their first record. */
-  private def split(records: Vector[(ProcessRef.Unknown, EffectEntry)]): Vector[(String, Vector[EffectEntry])] =
+  private def split(records: Vector[(ProcessRef.Unknown, EffectEntry)]): Vector[Batch] =
     val byProcess = mutable.LinkedHashMap.empty[String, mutable.ArrayBuffer[EffectEntry]]
     records.foreach((process, entry) => byProcess.getOrElseUpdate(process.value, mutable.ArrayBuffer.empty) += entry)
-    byProcess.iterator.map((process, entries) => process -> entries.toVector).toVector
+    byProcess.iterator.map((process, entries) => Batch(process, entries.toVector)).toVector
 
   /** A log is in delivery order: no record has a `seq` below the one before it, or below the last one written to the
     * log. No program can break this, so a record that does is a bug, and it fails the batch before any of it is
     * written.
     */
-  private def checkOrder(byProcess: Vector[(String, Vector[EffectEntry])]): Unit =
-    byProcess.foreach { (process, entries) =>
+  private def checkOrder(byProcess: Vector[Batch]): Unit =
+    byProcess.foreach { case Batch(process, entries) =>
       val seqs = lastSeqs.get(process).iterator ++ entries.iterator.map(_.key.deliverySeq)
       seqs.sliding(2).foreach {
         case Seq(previous, next) if next < previous =>
@@ -127,37 +132,56 @@ final class EffectStore[F[_]](config: JournalConfig, clock: Clock = Clock())(usi
       }
     }
 
-  /** Writes the records of one group, then syncs the logs it wrote to.
-    *
-    * A log goes into `active` before its file opens, so the log the put releases, if any, closes its file first, and no
-    * more than `maxOpenLogs` files are open. The written logs of the group are the most recently written, so the
-    * released log is never one waiting for its sync; it can be one of the group still to be written, which opens its
-    * file again.
-    */
-  private def write(group: Vector[(String, Vector[EffectEntry])]): F[Unit] =
-    effect
-      .delay {
-        group.map { (process, entries) =>
-          val existing = logs.get(process)
-          val log      = existing.getOrElse(newLog(process, directory.resolve(FileUtils.processId(process))))
-          active.put(process, log)
-          if existing.isEmpty then
-            log.init()
-            logs(process) = log
-          entries.foreach(entry => log.append(entry).get)
-          lastSeqs(process) = entries.last.key.deliverySeq
-          log
-        }
-      }
-      .flatMap { written =>
-        sync(written) >> effect.delay(group.foreach((_, entries) => raiseHighest(entries.last.key.deliverySeq)))
+  private def write(group: Vector[Batch]): F[Unit] = {
+
+    val writeBatch = (batch: Batch) =>
+      effect
+        .start(append(batch.process, batch.entries))
+        .flatMap(fa =>
+          fa.join.flatMap {
+            case Succeeded(value) => effect.pure(value)
+            case Failed(error)    => effect.raiseError(error)
+            case Canceled()       => effect.raiseError(new CancellationException("effect log store has been canceled"))
+          }
+        )
+
+    val writeBatches = (batches: Vector[Batch]) => Monad.sequence(batches.map(writeBatch))
+
+    val prepareLogs = (batches: Vector[Batch]) =>
+      effect.delay {
+        batches.foreach(b => getOrCreateLog(b.process))
       }
 
-  /** Forces the logs at the same time under HostCrash, because forces on different files overlap. */
-  private def sync(written: Vector[EffectLog]): F[Unit] =
-    config.durability match
-      case JournalDurability.HostCrash    => parallel.par(written.map(log => effect.delay(log.sync().get)))
-      case JournalDurability.ProcessCrash => effect.pure(())
+    val res = group
+      .sliding(config.maxOpenLogs)
+      .map { chunk =>
+        prepareLogs(chunk) >> writeBatches(chunk).flatMap(deliveries => effect.delay(deliveries.foreach(raiseHighest)))
+      }
+      .toList
+
+    Monad.sequenceDiscard(res)
+  }
+
+  private def append(process: String, entries: Vector[EffectEntry]): F[Long] = effect.delay {
+    val log = active.get(process)
+    require(log != null, s"log[${process}] is not active")
+    entries.foreach { entry =>
+      log.append(entry).get
+      log.sync().get
+    }
+    entries.last.key.deliverySeq
+  }
+
+  private def getOrCreateLog(process: String): EffectLog =
+    val log = logs.getOrElseUpdate(
+      process, {
+        val log = newLog(process, directory.resolve(FileUtils.processId(process)))
+        log.init()
+        log
+      }
+    )
+    active.put(process, log)
+    log
 
   private def newLog(process: String, logDirectory: Path): EffectLog =
     new EffectLog(
@@ -176,6 +200,10 @@ final class EffectStore[F[_]](config: JournalConfig, clock: Clock = Clock())(usi
     highestSeq = Some(highestSeq.fold(seq)(Math.max(_, seq)))
 
 object EffectStore:
+
+  // TODO dedicated async pool for log blocking ops
+
+  private case class Batch(process: String, entries: Vector[EffectEntry])
 
   /** A map in access order that holds at most `capacity` entries: a put past it removes the least recently put or read
     * entry and passes it to `onEvict`.
