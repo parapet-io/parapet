@@ -1,27 +1,18 @@
 package io.parapet.journal.effect
 
 import io.parapet.ProcessRef
-import io.parapet.effect.Clock
-import io.parapet.effect.Effect
 import io.parapet.effect.Monad.*
-import io.parapet.effect.Parallel
-import io.parapet.journal.FileUtils
-import io.parapet.journal.JournalConfig
-import io.parapet.journal.JournalDurability
+import io.parapet.effect.Outcome.{Canceled, Failed, Succeeded}
+import io.parapet.effect.{Clock, Effect, Monad, Parallel}
+import io.parapet.journal.{FileUtils, JournalConfig}
+import io.parapet.journal.effect.EffectStore.*
 import io.parapet.journal.log.Log
 
-import java.nio.file.Files
-import java.nio.file.Path
+import java.nio.file.{Files, Path}
 import scala.collection.mutable
+import scala.concurrent.CancellationException
 import scala.jdk.CollectionConverters.*
 import scala.util.Try
-
-import io.parapet.journal.effect.EffectStore.*
-import io.parapet.effect.Monad
-import io.parapet.effect.Outcome.Succeeded
-import io.parapet.effect.Outcome.Failed
-import io.parapet.effect.Outcome.Canceled
-import scala.concurrent.CancellationException
 
 //trait EffectStore[F[_]]:
 //  def
@@ -134,18 +125,19 @@ final class EffectStore[F[_]](config: JournalConfig, clock: Clock = Clock())(usi
 
   private def write(group: Vector[Batch]): F[Unit] = {
 
-    val writeBatch = (batch: Batch) =>
-      effect
-        .start(append(batch.process, batch.entries))
-        .flatMap(fa =>
-          fa.join.flatMap {
-            case Succeeded(value) => effect.pure(value)
-            case Failed(error)    => effect.raiseError(error)
-            case Canceled()       => effect.raiseError(new CancellationException("effect log store has been canceled"))
-          }
-        )
-
-    val writeBatches = (batches: Vector[Batch]) => Monad.sequence(batches.map(writeBatch))
+    val writeBatch   = (batch: Batch) => effect.start(append(batch.process, batch.entries))
+    val writeBatches = (batches: Vector[Batch]) =>
+      Monad.sequence(
+        batches
+          .map(writeBatch)
+          .map(fa =>
+            fa.flatMap(_.join.flatMap {
+              case Succeeded(value) => effect.pure(value)
+              case Failed(error)    => effect.raiseError(error)
+              case Canceled() => effect.raiseError(new CancellationException("effect log store has been canceled"))
+            })
+          )
+      )
 
     val prepareLogs = (batches: Vector[Batch]) =>
       effect.delay {
@@ -155,32 +147,33 @@ final class EffectStore[F[_]](config: JournalConfig, clock: Clock = Clock())(usi
     val res = group
       .sliding(config.maxOpenLogs)
       .map { chunk =>
-        prepareLogs(chunk) >> writeBatches(chunk).flatMap(deliveries => effect.delay(deliveries.foreach(raiseHighest)))
+        prepareLogs(chunk) >> writeBatches(chunk).flatMap(results =>
+          effect.delay(results.foreach { case AppendResult(process, lasSeq) =>
+            lastSeqs(process) = lasSeq
+            raiseHighest(lasSeq)
+          })
+        )
       }
       .toList
 
     Monad.sequenceDiscard(res)
   }
 
-  private def append(process: String, entries: Vector[EffectEntry]): F[Long] = effect.delay {
+  private def append(process: String, entries: Vector[EffectEntry]): F[AppendResult] = effect.delay {
     val log = active.get(process)
     require(log != null, s"log[${process}] is not active")
     entries.foreach { entry =>
       log.append(entry).get
       log.sync().get
     }
-    entries.last.key.deliverySeq
+    AppendResult(process, entries.last.key.deliverySeq)
   }
 
   private def getOrCreateLog(process: String): EffectLog =
-    val log = logs.getOrElseUpdate(
-      process, {
-        val log = newLog(process, directory.resolve(FileUtils.processId(process)))
-        log.init()
-        log
-      }
-    )
+    val exists = logs.contains(process)
+    val log    = logs.getOrElseUpdate(process, newLog(process, directory.resolve(FileUtils.processId(process))))
     active.put(process, log)
+    if !exists then log.init()
     log
 
   private def newLog(process: String, logDirectory: Path): EffectLog =
@@ -204,6 +197,7 @@ object EffectStore:
   // TODO dedicated async pool for log blocking ops
 
   private case class Batch(process: String, entries: Vector[EffectEntry])
+  private case class AppendResult(process: String, lasSeq: Long)
 
   /** A map in access order that holds at most `capacity` entries: a put past it removes the least recently put or read
     * entry and passes it to `onEvict`.
