@@ -295,25 +295,9 @@ object DslInterpreter:
         counter: AtomicInteger,
         thunk: () => F[A],
         codec: Codec[A]
-    ): F[A] =
-      effect.uncancellable { poll =>
-        // The number is taken when the operation runs, so it follows the order in which the branch runs them.
-        effect.delay(nextKey(prefix, counter, PathSegment.Kind.Suspend)).flatMap { key =>
-          poll(
-            effect.onCancel(attempt(effect.suspend(thunk())))(
-              context.admitEffect(process, EffectEntry(key, EffectOutcome.Cancelled())) >>
-                effect.delay(println("record cancel"))
-            )
-          ).flatMap { result =>
-            recorded(key, result, codec) match
-              case Success((entry, continuation)) => context.admitEffect(process, entry) >> continuation
-              case Failure(error)                 =>
-                effect.raiseError(
-                  RecoveryContractViolation(process, s"the outcome of $key cannot be stored: $error", Some(error))
-                )
-          }
-        }
-      }
+    ): F[A] = {
+      record(process, () => nextKey(prefix, counter, PathSegment.Kind.Suspend), _ => thunk(), codec)
+    }
 
     private def record[A](
         process: ProcessRef.Unknown,
