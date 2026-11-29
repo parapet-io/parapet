@@ -17,6 +17,7 @@ import java.util.concurrent.atomic.{AtomicBoolean, AtomicLong, AtomicReference}
 import scala.collection.mutable.ListBuffer
 import scala.jdk.CollectionConverters.*
 import scala.util.{Failure, Success}
+import io.parapet.journal.effect.EffectKey
 
 /** The runtime state for a single parapet application: registry of running processes, supervision graph, event log, and
   * a handle to the [[Scheduler]] that drives them.
@@ -96,11 +97,8 @@ class Context[F[_]](
   /** The largest encoded effect record the effect journal accepts. */
   private[parapet] def maxEffectEntryBytes: Int = config.journal.maxEntryBytes
 
-  /** How the code of `state` treats recorded operations outside a journaled delivery: they are refused in a replayable
-    * process while the journal is on, and not recorded otherwise.
-    */
-  private[parapet] def recordingOutsideDelivery(state: ProcessState[F]): Recording =
-    if journalEnabled && state.replayable then Recording.Refused else Recording.Off
+  private[parapet] def recording(deliverySeq: Long, state: ProcessState[F]): Recording =
+    if journalEnabled && state.replayable then Recording.Branch(EffectKey(deliverySeq, List.empty)) else Recording.Off
 
   /** Encode lazily before the recorder can assign a delivery sequence. */
   private[parapet] def encodeEvent[A <: Event](event: A, codec: Codec[A]): F[Array[Byte]] =

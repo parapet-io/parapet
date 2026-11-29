@@ -2,7 +2,7 @@ package io.parapet.effect
 
 import io.parapet.dsl.Dsl
 import io.parapet.dsl.Dsl.{DslF, WithDsl}
-import io.parapet.effect.EffectFiber
+import io.parapet.{Codec, CodecAvailability}
 
 /** Handle to a forked, concurrently-running [[Dsl]] computation.
   *
@@ -19,14 +19,22 @@ trait Fiber[F[_], A]:
 object Fiber:
   /** A real concurrent [[Fiber]] backed by an [[EffectFiber]] from the underlying effect runtime.
     */
-  final class RuntimeFiber[F[_], A](fiber: EffectFiber[F, A]) extends Fiber[F, A] with WithDsl[F]:
+  // TODO move to runtime package
+  final class RuntimeFiber[F[_], A](fiber: EffectFiber[F, A], codec: Option[Codec[Outcome[A]]])
+      extends Fiber[F, A]
+      with WithDsl[F]:
     import dsl.*
 
+    private val codecAvailability: CodecAvailability[Outcome[A]] = codec match {
+      case Some(value) => CodecAvailability.Available(value)
+      case None        => CodecAvailability.Missing()
+    }
+
     def join: DslF[F, Outcome[A]] =
-      suspend(fiber.join)
+      suspend(fiber.join)(using codecAvailability)
 
     def cancel: DslF[F, Unit] =
-      suspend(fiber.cancel)
+      unrecorded(suspend(fiber.cancel))
 
   /** A trivial fiber that wraps an already-known value; used by the `Id` interpreter where fork is degenerate.
     */

@@ -1,6 +1,7 @@
 package io.parapet.journal.effect
 
 import io.parapet.Codec
+import io.parapet.exceptions.RecordedEffectException
 
 import java.util.{Collections, IdentityHashMap}
 import scala.annotation.tailrec
@@ -32,8 +33,11 @@ object FailureData:
 
     chain(error, Nil, 0)
       .foldLeft(Option.empty[FailureData]) { (cause, throwable) =>
+        val typeName = throwable match
+          case recorded: RecordedEffectException => recorded.exceptionType
+          case other                             => other.getClass.getName
         Some(
-          FailureData(throwable.getClass.getName, Option(throwable.getMessage), throwable.getStackTrace.toList, cause)
+          FailureData(typeName, Option(throwable.getMessage), throwable.getStackTrace.toList, cause)
         )
       }
       .get

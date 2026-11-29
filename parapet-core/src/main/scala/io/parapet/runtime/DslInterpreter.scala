@@ -3,14 +3,14 @@ package io.parapet.runtime
 import io.parapet.dsl.Dsl.*
 import io.parapet.dsl.{Dsl, FunctionK, ~>}
 import io.parapet.effect.Monad.*
-import io.parapet.effect.{Deferred, Effect, Fiber}
+import io.parapet.effect.{Deferred, Effect, Fiber, Outcome}
 import io.parapet.exceptions.{RecordedEffectException, RecoveryContractViolation}
 import io.parapet.journal.effect.{EffectEntry, EffectKey, EffectOutcome, FailureData, PathSegment}
 import io.parapet.runtime.Context.ProcessState
 import io.parapet.runtime.Scheduler.{Deliver, ProcessQueueIsFull}
 import io.parapet.runtime.Scope
 import io.parapet.{Codec, Event, Process, ProcessRef}
-
+import io.parapet.journal.effect.Codecs.given
 import java.util.concurrent.atomic.AtomicInteger
 import scala.util.{Failure, Success, Try}
 
@@ -109,7 +109,7 @@ object DslInterpreter:
               processState,
               scope,
               Recording.Branch(prefix.copy(path = prefix.path :+ PathSegment(counter.incrementAndGet, kind))),
-              counter
+              new AtomicInteger(0)
             )
           case Recording.Off     => off
           case Recording.Refused => same(scope) // todo delete
@@ -120,7 +120,7 @@ object DslInterpreter:
           processState,
           scope,
           Recording.Branch(prefix.copy(path = prefix.path :+ PathSegment(counter.incrementAndGet, kind))),
-          counter
+          new AtomicInteger(0)
         )
 
       new FunctionK[[x] =>> FlowOp[F, x], F]:
@@ -131,6 +131,8 @@ object DslInterpreter:
 
             case UnitFlow() =>
               effect.pure(())
+
+            case Unrecorded(body) => body.asInstanceOf[DslF[F, A]].foldMap(off).asInstanceOf[F[A]]
 
             case Send(event, senderOverride, receiver, receivers) =>
               if context.replaying then effect.pure(())
@@ -163,13 +165,17 @@ object DslInterpreter:
                 .foldMap(same(scope))
 
             case Fork(flow, codec) =>
+              val outcomeCodec: Option[Codec[Outcome[A]]] = codec.map { value =>
+                given Codec[A] = value.asInstanceOf[Codec[A]]
+                summon[Codec[Outcome[A]]]
+              }
               effect
                 .start(
                   flow
                     .asInstanceOf[DslF[F, A]]
                     .foldMap(branch(PathSegment.Kind.Fork))
                 )
-                .map(fiber => Fiber.RuntimeFiber(fiber).asInstanceOf[A])
+                .map(fiber => Fiber.RuntimeFiber(fiber, outcomeCodec).asInstanceOf[A])
 
             case delay: Delay[F] =>
               if context.replaying then effect.pure(()) else effect.sleep(delay.duration)
@@ -295,9 +301,7 @@ object DslInterpreter:
         counter: AtomicInteger,
         thunk: () => F[A],
         codec: Codec[A]
-    ): F[A] = {
-      record(process, () => nextKey(prefix, counter, PathSegment.Kind.Suspend), _ => thunk(), codec)
-    }
+    ): F[A] = record(process, () => nextKey(prefix, counter, PathSegment.Kind.Suspend), _ => thunk(), codec)
 
     private def record[A](
         process: ProcessRef.Unknown,
@@ -308,7 +312,7 @@ object DslInterpreter:
       effect.uncancellable { poll =>
         // The number is taken when the operation runs, so it follows the order in which the branch runs them.
         effect.delay(keyThunk()).flatMap { key =>
-          poll(effect.onCancel(attempt(effect.suspend(thunk(key))))(effect.delay(println("cancel")))).flatMap { result =>
+          poll(attempt(effect.suspend(thunk(key)))).flatMap { result =>
             recorded(key, result, codec) match
               case Success((entry, continuation)) => context.admitEffect(process, entry) >> continuation
               case Failure(error)                 =>
@@ -318,15 +322,6 @@ object DslInterpreter:
           }
         }
       }
-
-//    private def record[A](
-//                           process: ProcessRef.Unknown,
-//                           key: EffectKey,
-//                           kind: PathSegment.Kind,
-//                           counter: AtomicInteger,
-//                           thunk: () => F[A],
-//                           codec: Codec[A]
-//                         )
 
     /** The record of an outcome, and how the handler continues after it: with the value, or with the exception built
       * from the recorded failure. Fails when the outcome cannot be stored: the value or the failure does not encode, or
@@ -346,13 +341,6 @@ object DslInterpreter:
               (EffectOutcome.Failure(data), effect.raiseError[A](RecordedEffectException.toException(data)))
             }
         entry = EffectEntry(key, outcome)
-      // bytes <- summon[Codec[EffectEntry]].encode(entry)
-      // _     <- Try(
-      //   require(
-      //     bytes.length <= context.maxEffectEntryBytes,
-      //     s"the record takes ${bytes.length} bytes, more than maxEntryBytes ${context.maxEffectEntryBytes}"
-      //   )
-      // )
       yield (entry, continuation)
 
     /** The key of the branch's next operation: the prefix with the next number and `kind` appended. */

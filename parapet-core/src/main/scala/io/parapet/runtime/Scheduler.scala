@@ -492,10 +492,9 @@ object Scheduler:
                   s"replayable process ${processState.process.ref} does not provide an event codec"
                 )
               )
-        else
-          val recording = context.recordingOutsideDelivery(processState)
-          if snapEnabled then context.nextSeq().flatMap(onDelivered) >> effect.pure(recording)
-          else effect.pure(recording)
+        context
+          .nextSeq()
+          .flatMap(seq => onDelivered(seq) >> effect.pure(context.recording(seq, processState)))
 
       private def journalAdmit[A <: Event](envelope: Envelope, codec: Codec[A]): F[Long] =
         // onConsume checked that the receiver handles this non-system event. The cast reconnects that fact after the
@@ -805,7 +804,7 @@ object Scheduler:
                         processState,
                         interpreter,
                         scope,
-                        context.recordingOutsideDelivery(processState)
+                        Recording.Off
                       )
                     )
                     .flatMap {

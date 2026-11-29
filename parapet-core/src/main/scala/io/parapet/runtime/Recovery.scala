@@ -113,7 +113,7 @@ final class Recovery[F[_]](context: Context[F], interpreter: Interpreter[F])(usi
                 .process(event)
                 .foldMap(
                   interpreter
-                    .interpret(ProcessRef.SystemRef, state, Scope.empty, context.recordingOutsideDelivery(state))
+                    .interpret(ProcessRef.SystemRef, state, Scope.empty, Recording.Off)
                 )
                 .void
             )

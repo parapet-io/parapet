@@ -3,15 +3,15 @@ package io.parapet.dsl
 import io.parapet
 import io.parapet.annotations.developerApi
 import io.parapet.effect.Fiber
-import io.parapet.runtime.{DslInterpreter, Scope}
-import io.parapet.{Event, ProcessRef}
+import io.parapet.runtime.Scope
+import io.parapet.*
 
 import scala.concurrent.duration.FiniteDuration
 
 /** The parapet process DSL: an algebra of effectful operations a [[Process]] can perform.
   *
   * Programs are built as values of [[Dsl.DslF]] using the operators on [[Dsl.FlowOps]] (sending events, forking fibers,
-  * racing concurrent computations, etc.) and later interpreted by the runtime via [[DslInterpreter]] into the user's
+  * racing concurrent computations, etc.) and later interpreted by the runtime via [[io.parapet.runtime.DslInterpreter]] into the user's
   * effect type `F[_]`.
   *
   * Encoding the DSL as a free monad over [[Dsl.FlowOp]] means programs are just data - inspectable, composable, and
@@ -29,7 +29,7 @@ object Dsl:
     */
   type DslF[F[_], A] = Free[[x] =>> Dsl[F, x], A]
 
-  /** Root of the algebra. Each `FlowOp` is an instruction the [[DslInterpreter]] knows how to run; user code does not
+  /** Root of the algebra. Each `FlowOp` is an instruction the [[io.parapet.runtime.DslInterpreter]] knows how to run; user code does not
     * normally pattern-match on these directly.
     */
   sealed trait FlowOp[F[_], A]
@@ -53,6 +53,8 @@ object Dsl:
       receivers: Seq[ProcessRef.Unknown]
   ) extends FlowOp[F, Unit]
 
+  final case class Unrecorded[F[_], G[_], A](flow: Free[G, A]) extends FlowOp[F, A]
+
   /** Re-emits `event` to `receivers` while preserving the original sender of the event currently being handled.
     */
   final case class Forward[F[_]](event: () => Event, receivers: Seq[ProcessRef.Unknown]) extends FlowOp[F, Unit]
@@ -69,14 +71,18 @@ object Dsl:
 
   /** Forks `flow` as a [[Fiber]] that runs concurrently; the fiber handle is returned for later join/cancel.
     */
-  final case class Fork[F[_], G[_], A](flow: Free[G, A]) extends FlowOp[F, Fiber[F, A]]
+  final case class Fork[F[_], G[_], A](flow: Free[G, A], codec: Option[parapet.Codec[A]]) extends FlowOp[F, Fiber[F, A]]
 
   /** Registers `child` as a sub-process of `parent`, integrating it into the supervision graph.
     */
   final case class Register[F[_]](parent: ProcessRef.Unknown, child: parapet.Process[F, ?]) extends FlowOp[F, Unit]
 
   /** Races `first` against `second` and returns whichever wins, cancelling the loser. */
-  final case class Race[F[_], G[_], A, B](first: Free[G, A], second: Free[G, B]) extends FlowOp[F, Either[A, B]]
+  final case class Race[F[_], G[_], A, B](
+      first: Free[G, A],
+      second: Free[G, B],
+      codec: Option[Codec[Either[A, B]]]
+  ) extends FlowOp[F, Either[A, B]]
 
   /** Suspends a side-effecting computation in the underlying effect type `F`. In a replayable process with the journal
     * on, its outcome is recorded, its value encoded with `codec`; without a codec it cannot be recorded.
@@ -212,6 +218,9 @@ object Dsl:
       */
     def flow[A](value: => Free[C, A]): Free[C, A] =
       Free.inject[[x] =>> FlowOp[F, x], C, A](SuspendF[F, C, A](() => value))
+
+    def unrecorded[A](value: Free[C, A]): Free[C, A] =
+      Free.inject[[x] =>> FlowOp[F, x], C, A](Unrecorded[F, C, A](value))
 
     /** Lazily constructs and sends `event` to `receiver` (and any additional refs in `other`). The current process is
       * recorded as the sender.
@@ -367,8 +376,8 @@ object Dsl:
       * yield ()
       * }}}
       */
-    def fork[A](flow: Free[C, A]): Free[C, Fiber[F, A]] =
-      Free.inject[[x] =>> FlowOp[F, x], C, Fiber[F, A]](Fork[F, C, A](flow))
+    def fork[A](flow: Free[C, A])(using codec: parapet.CodecAvailability[A]): Free[C, Fiber[F, A]] =
+      Free.inject[[x] =>> FlowOp[F, x], C, Fiber[F, A]](Fork[F, C, A](flow, codec.toOption))
 
     /** Registers one or more child processes under `parent`.
       *
@@ -415,8 +424,17 @@ object Dsl:
       *
       * Output: `winner`.
       */
-    def race[A, B](first: Free[C, A], second: Free[C, B]): Free[C, Either[A, B]] =
-      Free.inject[[x] =>> FlowOp[F, x], C, Either[A, B]](Race[F, C, A, B](first, second))
+    def race[A, B](first: Free[C, A], second: Free[C, B])(using
+        codecA: parapet.CodecAvailability[A],
+        codecB: parapet.CodecAvailability[B]
+    ): Free[C, Either[A, B]] =
+      Free.inject[[x] =>> FlowOp[F, x], C, Either[A, B]](
+        Race[F, C, A, B](
+          first,
+          second,
+          codecA.toOption.zip(codecB.toOption).map((a, b) => new EitherCodec()(using a, b))
+        )
+      )
 
     /** Suspends a side-effecting `F`-program inside the DSL.
       *

@@ -7,6 +7,12 @@ import io.parapet.journal.effect.EffectKey
   * interpreter.
   */
 enum Recording:
+
+  def key: Option[EffectKey] =
+    this match
+      case Branch(prefix) => Option(prefix)
+      case Off | Refused  => Option.empty
+
   /** Operations are recorded under this branch: the delivery's `seq` and the path prefix. */
   case Branch(prefix: EffectKey)
 

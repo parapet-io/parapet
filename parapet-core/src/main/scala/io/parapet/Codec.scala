@@ -148,6 +148,26 @@ final private[parapet] class OptionCodec[A: Codec] extends Codec[Option[A]]:
       case tag     => throw new DecodeException(s"invalid option tag $tag")
   }
 
+final private[parapet] class EitherCodec[A: Codec, B: Codec] extends Codec[Either[A, B]]:
+  private val codecA         = summon[Codec[A]]
+  private val codecB         = summon[Codec[B]]
+  private val LeftTag: Byte  = 0x00
+  private val RightTag: Byte = 0x01
+
+  def encode(value: Either[A, B]): Try[Array[Byte]] = Try {
+    value match {
+      case Left(value)  => Codec.concat(Vector(Array(LeftTag), codecA.encode(value).get))
+      case Right(value) => Codec.concat(Vector(Array(RightTag), codecB.encode(value).get))
+    }
+  }
+
+  def decode(buff: ByteBuffer): Try[Either[A, B]] = Try {
+    buff.get() match
+      case LeftTag  => Left(codecA.decode(buff).get)
+      case RightTag => Right(codecB.decode(buff).get)
+      case tag      => throw new DecodeException(s"invalid either tag $tag")
+  }
+
 /** Encodes a stack frame field by field. The class loader, module, module version and file name may be absent. */
 private[parapet] object StackTraceElementCodec extends Codec[StackTraceElement]:
   private val optional = OptionCodec[String]()
