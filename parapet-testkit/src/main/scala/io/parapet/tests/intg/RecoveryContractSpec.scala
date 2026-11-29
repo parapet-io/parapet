@@ -31,9 +31,9 @@ abstract class RecoveryContractSpec[F[_]] extends AnyFlatSpec with IntegrationSp
       new IllegalArgumentException("the recovery-contract codec does not decode business events")
     )
 
-  "A replayable process" should "fail when it uses Suspend" in
+  "A replayable process" should "fail when it uses a Suspend whose value has no codec" in
     expectViolation(new Process[F, Event] with Replayable:
-      def handle: Receive = { case Start => suspend(ct.delay(())) })
+      def handle: Receive = { case Start => suspend(ct.delay(new Object)).map(_ => ()) })
 
   it should "fail when it uses Fork" in
     expectViolation(new Process[F, Event] with Replayable:

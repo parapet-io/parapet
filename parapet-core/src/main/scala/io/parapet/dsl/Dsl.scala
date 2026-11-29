@@ -53,6 +53,9 @@ object Dsl:
       receivers: Seq[ProcessRef.Unknown]
   ) extends FlowOp[F, Unit]
 
+  /** Runs `flow` without the effect journal, under [[io.parapet.runtime.Recording.Off]]: nothing inside it is recorded
+    * or read back, live or at replay.
+    */
   final case class Unrecorded[F[_], G[_], A](flow: Free[G, A]) extends FlowOp[F, A]
 
   /** Re-emits `event` to `receivers` while preserving the original sender of the event currently being handled.
@@ -219,6 +222,15 @@ object Dsl:
     def flow[A](value: => Free[C, A]): Free[C, A] =
       Free.inject[[x] =>> FlowOp[F, x], C, A](SuspendF[F, C, A](() => value))
 
+    /** Runs `value` without the effect journal: nothing inside it is recorded, and nothing is read back from the
+      * journal, live or at replay.
+      *
+      * Example:
+      *
+      * {{{
+      * unrecorded(suspend(fiber.cancel))
+      * }}}
+      */
     def unrecorded[A](value: Free[C, A]): Free[C, A] =
       Free.inject[[x] =>> FlowOp[F, x], C, A](Unrecorded[F, C, A](value))
 
@@ -284,8 +296,8 @@ object Dsl:
       *
       * Possible outputs: `12` or `21`.
       */
-    def par[A](flows: Free[C, A]*): Free[C, List[Fiber[F, A]]] =
-      sequence(flows.toList.map(fork))
+    def par[A](flows: Free[C, A]*)(using codec: parapet.CodecAvailability[A]): Free[C, List[Fiber[F, A]]] =
+      sequence(flows.toList.map(fork(_)))
 
     /** Suspends every operation that follows for `duration`.
       *

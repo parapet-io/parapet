@@ -28,6 +28,11 @@ private[parapet] object IntCodec extends Codec[Int]:
     Try(ByteBuffer.allocate(Integer.BYTES).putInt(value).array())
   def decode(buff: ByteBuffer): Try[Int] = Try(buff.getInt())
 
+/** Encodes `()` as no bytes: there is only one value, so there is nothing to store. */
+private[parapet] object UnitCodec extends Codec[Unit]:
+  def encode(value: Unit): Try[Array[Byte]] = Try(Array.emptyByteArray)
+  def decode(buff: ByteBuffer): Try[Unit]   = Try(())
+
 private[parapet] object LongCodec extends Codec[Long]:
   def encode(value: Long): Try[Array[Byte]] =
     Try(ByteBuffer.allocate(java.lang.Long.BYTES).putLong(value).array())
@@ -199,6 +204,7 @@ private[parapet] object StackTraceElementCodec extends Codec[StackTraceElement]:
   }
 
 object Codec:
+  given Codec[Unit]              = UnitCodec
   given Codec[Int]               = IntCodec
   given Codec[Long]              = LongCodec
   given Codec[String]            = StringCodec
