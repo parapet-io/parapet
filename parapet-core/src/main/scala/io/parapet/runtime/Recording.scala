@@ -11,13 +11,12 @@ enum Recording:
   def key: Option[EffectKey] =
     this match
       case Branch(prefix) => Option(prefix)
-      case Off | Refused  => Option.empty
+      case Off            => Option.empty
 
   /** Operations are recorded under this branch: the delivery's `seq` and the path prefix. */
   case Branch(prefix: EffectKey)
 
-  /** Nothing is recorded: operations run as in a process that is not replayable. */
+  /** Nothing is recorded: operations run as in a process that is not replayable. An event that is not journaled, such
+    * as a lifecycle event, has no `seq` to record under, so its handler runs under it.
+    */
   case Off
-
-  /** An operation that would be recorded raises [[io.parapet.exceptions.RecoveryContractViolation]]. */
-  case Refused

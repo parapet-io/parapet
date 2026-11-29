@@ -3,15 +3,14 @@ package io.parapet.runtime
 import io.parapet.dsl.Dsl.*
 import io.parapet.dsl.{Dsl, FunctionK, ~>}
 import io.parapet.effect.Monad.*
-import io.parapet.effect.{Deferred, Effect, Fiber, Outcome}
+import io.parapet.effect.{Deferred, Effect, EffectFiber, Fiber, Outcome}
 import io.parapet.exceptions.{RecordedEffectException, RecoveryContractViolation}
 import io.parapet.journal.effect.{EffectEntry, EffectKey, EffectOutcome, FailureData, PathSegment}
 import io.parapet.runtime.Context.ProcessState
 import io.parapet.runtime.Scheduler.{Deliver, ProcessQueueIsFull}
 import io.parapet.runtime.Scope
 import io.parapet.{Codec, Event, Process, ProcessRef}
-import io.parapet.journal.effect.Codecs.given
-import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.{AtomicInteger, AtomicReference}
 import scala.util.{Failure, Success, Try}
 
 /** Translates parapet [[Dsl.FlowOp]] programs into the user's effect type `F[_]`.
@@ -101,27 +100,9 @@ object DslInterpreter:
       def refuse[A](reason: String): F[A] =
         effect.raiseError(RecoveryContractViolation(processState.process.ref, reason))
 
-      def branch(kind: PathSegment.Kind): ([x] =>> FlowOp[F, x]) ~> F =
-        recording match
-          case Recording.Branch(prefix) =>
-            interpretIn(
-              sender,
-              processState,
-              scope,
-              Recording.Branch(prefix.copy(path = prefix.path :+ PathSegment(counter.incrementAndGet, kind))),
-              new AtomicInteger(0)
-            )
-          case Recording.Off     => off
-          case Recording.Refused => same(scope) // todo delete
-
-      def branchFrom(prefix: EffectKey, kind: PathSegment.Kind): ([x] =>> FlowOp[F, x]) ~> F =
-        interpretIn(
-          sender,
-          processState,
-          scope,
-          Recording.Branch(prefix.copy(path = prefix.path :+ PathSegment(counter.incrementAndGet, kind))),
-          new AtomicInteger(0)
-        )
+      // A new branch at `key`, with a counter of its own.
+      def branch(key: EffectKey): ([x] =>> FlowOp[F, x]) ~> F =
+        interpretIn(sender, processState, scope, Recording.Branch(key), new AtomicInteger(0))
 
       new FunctionK[[x] =>> FlowOp[F, x], F]:
         def apply[A](fa: FlowOp[F, A]): F[A] =
@@ -165,17 +146,28 @@ object DslInterpreter:
                 .foldMap(same(scope))
 
             case Fork(flow, codec) =>
-              val outcomeCodec: Option[Codec[Outcome[A]]] = codec.map { value =>
-                given Codec[A] = value.asInstanceOf[Codec[A]]
-                summon[Codec[Outcome[A]]]
-              }
-              effect
-                .start(
-                  flow
-                    .asInstanceOf[DslF[F, A]]
-                    .foldMap(branch(PathSegment.Kind.Fork))
-                )
-                .map(fiber => Fiber.RuntimeFiber(fiber, outcomeCodec).asInstanceOf[A])
+              val body = flow.asInstanceOf[DslF[F, Any]]
+              recording match
+                case Recording.Branch(prefix) =>
+                  codec match
+                    case None        => refuse("fork has no codec for its value, so its end cannot be recorded")
+                    case Some(codec) =>
+                      for
+                        // The parent takes the number before the body starts, so the body's prefix does not depend
+                        // on which fiber runs first.
+                        key   <- effect.delay(nextKey(prefix, counter, PathSegment.Kind.Fork))
+                        fiber <- startRecordedFork(
+                          processState.process.ref,
+                          key,
+                          codec.asInstanceOf[Codec[Any]],
+                          body.foldMap(branch(key))
+                        )
+                      yield Fiber.RuntimeFiber(fiber).asInstanceOf[A]
+
+                case Recording.Off =>
+                  effect
+                    .start(body.foldMap(off))
+                    .map(fiber => Fiber.RuntimeFiber(fiber).asInstanceOf[A])
 
             case delay: Delay[F] =>
               if context.replaying then effect.pure(()) else effect.sleep(delay.duration)
@@ -185,9 +177,7 @@ object DslInterpreter:
 
             case Suspend(thunk, codec) =>
               recording match
-                case Recording.Off     => effect.suspend(thunk())
-                case Recording.Refused =>
-                  refuse("suspend runs outside a journaled delivery, so its outcome cannot be recorded")
+                case Recording.Off            => effect.suspend(thunk())
                 case Recording.Branch(prefix) =>
                   if context.replaying then refuse("replay of a recorded suspend is not supported yet")
                   else
@@ -210,15 +200,19 @@ object DslInterpreter:
                     process = processState.process.ref,
                     keyThunk = () => prefix.append(PathSegment(counter.incrementAndGet(), PathSegment.Kind.Race)),
                     thunk = { key =>
-                      val first0  = first.asInstanceOf[DslF[F, Any]].foldMap(branchFrom(key, PathSegment.Kind.RaceLeft))
-                      val second0 =
-                        second.asInstanceOf[DslF[F, Any]].foldMap(branchFrom(key, PathSegment.Kind.RaceRight))
+                      val first0 =
+                        first
+                          .asInstanceOf[DslF[F, Any]]
+                          .foldMap(branch(nextKey(key, counter, PathSegment.Kind.RaceLeft)))
+                      val second0 = second
+                        .asInstanceOf[DslF[F, Any]]
+                        .foldMap(branch(nextKey(key, counter, PathSegment.Kind.RaceRight)))
                       effect.race(first0, second0).asInstanceOf[F[A]]
                     },
-                    codec.get.asInstanceOf[Codec[A]]
+                    codec = codec.get.asInstanceOf[Codec[A]]
                   )
 
-                case Recording.Off | Recording.Refused =>
+                case Recording.Off =>
                   val first0  = first.asInstanceOf[DslF[F, Any]].foldMap(same(scope))
                   val second0 = second.asInstanceOf[DslF[F, Any]].foldMap(same(scope))
                   effect.race(first0, second0).asInstanceOf[F[A]]
@@ -292,8 +286,7 @@ object DslInterpreter:
                 .foldMap(same(f(scope)))
 
     /** Runs a recorded `suspend` live. It takes the branch's next number, runs the effect, admits the outcome to the
-      * effect journal, then continues with the value, or raises the exception built from the recorded failure. A
-      * cancelled effect records nothing; an effect that ended gets its outcome admitted without cancellation.
+      * effect journal, then continues with the value, or raises the exception built from the recorded failure.
       */
     private def recordSuspend[A](
         process: ProcessRef.Unknown,
@@ -301,8 +294,13 @@ object DslInterpreter:
         counter: AtomicInteger,
         thunk: () => F[A],
         codec: Codec[A]
-    ): F[A] = record(process, () => nextKey(prefix, counter, PathSegment.Kind.Suspend), _ => thunk(), codec)
+    ): F[A] =
+      record(process, () => nextKey(prefix, counter, PathSegment.Kind.Suspend), _ => thunk(), codec)
 
+    /** Runs a recorded operation live and admits its outcome at its key. A cancelled one admits `Cancelled`: the
+      * operation is what knows it was stopped. One that ended admits its value or its failure, and is not cancelled
+      * after that.
+      */
     private def record[A](
         process: ProcessRef.Unknown,
         keyThunk: () => EffectKey,
@@ -312,40 +310,78 @@ object DslInterpreter:
       effect.uncancellable { poll =>
         // The number is taken when the operation runs, so it follows the order in which the branch runs them.
         effect.delay(keyThunk()).flatMap { key =>
-          poll(attempt(effect.suspend(thunk(key)))).flatMap { result =>
-            recorded(key, result, codec) match
-              case Success((entry, continuation)) => context.admitEffect(process, entry) >> continuation
-              case Failure(error)                 =>
-                effect.raiseError(
-                  RecoveryContractViolation(process, s"the outcome of $key cannot be stored: $error", Some(error))
-                )
-          }
+          // The finalizer is installed while masked, so a cancel that lands in the effect always runs it.
+          effect
+            .onCancel(poll(attempt(effect.suspend(thunk(key)))))(
+              context.admitEffect(process, EffectEntry(key, EffectOutcome.Cancelled()))
+            )
+            .flatMap {
+              case Right(value) =>
+                entryOfSuccess(process, key, value, codec).flatMap(context.admitEffect(process, _)).map(_ => value)
+              case Left(error) =>
+                entryOfError(process, key, error).flatMap { entry =>
+                  context.admitEffect(process, entry) >> effect.raiseError(recordedException(error))
+                }
+            }
         }
       }
 
-    /** The record of an outcome, and how the handler continues after it: with the value, or with the exception built
-      * from the recorded failure. Fails when the outcome cannot be stored: the value or the failure does not encode, or
-      * the record is larger than the journal accepts.
-      */
-    private def recorded[A](
+    /** The record of `value` at `key`. Raises [[RecoveryContractViolation]] when the value does not encode. */
+    private def entryOfSuccess[A](
+        process: ProcessRef.Unknown,
         key: EffectKey,
-        result: Either[Throwable, A],
+        value: A,
         codec: Codec[A]
-    ): Try[(EffectEntry, F[A])] =
-      for
-        (outcome, continuation) <- result match
-          case Right(value) =>
-            codec.encode(value).map(bytes => (EffectOutcome.Success(bytes), effect.pure(value)))
-          case Left(error) =>
-            Try(FailureData.of(error)).map { data =>
-              (EffectOutcome.Failure(data), effect.raiseError[A](RecordedEffectException.toException(data)))
-            }
-        entry = EffectEntry(key, outcome)
-      yield (entry, continuation)
+    ): F[EffectEntry] =
+      codec.encode(value) match
+        case Success(bytes) => effect.pure(EffectEntry(key, EffectOutcome.Success(bytes)))
+        case Failure(error) => effect.raiseError(unstorable(process, key, error))
 
-    /** The key of the branch's next operation: the prefix with the next number and `kind` appended. */
+    /** The record of `error` at `key`. Raises [[RecoveryContractViolation]] when its failure data cannot be built. */
+    private def entryOfError(process: ProcessRef.Unknown, key: EffectKey, error: Throwable): F[EffectEntry] =
+      Try(FailureData.of(error)) match
+        case Success(data)  => effect.pure(EffectEntry(key, EffectOutcome.Failure(data)))
+        case Failure(cause) => effect.raiseError(unstorable(process, key, cause))
+
+    // The exception built from the failure data of `error`, as replay builds it from the record.
+    private def recordedException(error: Throwable): RecordedEffectException =
+      RecordedEffectException.toException(FailureData.of(error))
+
+    private def unstorable(process: ProcessRef.Unknown, key: EffectKey, error: Throwable): RecoveryContractViolation =
+      RecoveryContractViolation(process, s"the outcome of $key cannot be stored: $error", Some(error))
+
     private def nextKey(prefix: EffectKey, counter: AtomicInteger, kind: PathSegment.Kind): EffectKey =
       EffectKey(prefix.deliverySeq, prefix.path :+ PathSegment(counter.incrementAndGet(), kind))
+
+    // A fork whose outcome is recorded at `key` by the first of `join` and `cancel` to see it. Both wait for the fiber
+    // to end, so the record is the outcome `join` returns. A fork nobody joins or cancels records no outcome.
+    private def startRecordedFork(
+        process: ProcessRef.Unknown,
+        key: EffectKey,
+        codec: Codec[Any],
+        body: F[Any]
+    ): F[EffectFiber[F, Any]] =
+      effect.start(body).map { fiber =>
+        val end = new AtomicReference[Option[Outcome[Any]]](None)
+
+        // Records `outcome` unless it is recorded already, and returns it as live `join` returns it.
+        def record(outcome: Outcome[Any]): F[Outcome[Any]] =
+          val recorded: F[(EffectEntry, Outcome[Any])] = outcome match
+            case Outcome.Canceled()       => effect.pure((EffectEntry(key, EffectOutcome.Cancelled()), outcome))
+            case Outcome.Succeeded(value) => entryOfSuccess(process, key, value, codec).map((_, outcome))
+            case Outcome.Failed(error)    =>
+              entryOfError(process, key, error).map((_, Outcome.Failed(recordedException(error))))
+          recorded.flatMap { (entry, live) =>
+            effect.delay(end.compareAndExchange(None, Some(live))).flatMap {
+              case None           => context.admitEffect(process, entry).map(_ => live)
+              case Some(previous) => effect.pure(previous)
+            }
+          }
+
+        new EffectFiber[F, Any]:
+          def join: F[Outcome[Any]] = fiber.join.flatMap(record)
+          def cancel: F[Unit]       = fiber.cancel >> join.void
+      }
 
     private def attempt[A](fa: F[A]): F[Either[Throwable, A]] =
       fa.map[Either[Throwable, A]](Right(_)).handleErrorWith(error => effect.pure(Left(error)))
