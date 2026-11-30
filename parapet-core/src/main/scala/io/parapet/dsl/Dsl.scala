@@ -107,8 +107,7 @@ object Dsl:
     *   - the current handler flow continues immediately
     *   - the process does not accept its next mailbox event until all offloaded work completes
     */
-  // why A, not Unit
-  final case class Offload[F[_], G[_], A](body: () => Free[G, A]) extends FlowOp[F, Unit]
+  final case class Offload[F[_], G[_]](body: () => Free[G, Unit]) extends FlowOp[F, Unit]
 
   /** Aborts the program with `error`. */
   final case class RaiseError[F[_], A](error: Throwable) extends FlowOp[F, A]
@@ -505,10 +504,10 @@ object Dsl:
       * process keeps consuming new mailbox events while it runs. `offload` still gates the process before the next
       * mailbox event.
       */
-    def offload[A](thunk: => Free[C, A]): Free[C, Unit] =
-      Free.inject[[x] =>> FlowOp[F, x], C, Unit](Offload[F, C, A](() => thunk))
+    def offload(thunk: => Free[C, Unit]): Free[C, Unit] =
+      Free.inject[[x] =>> FlowOp[F, x], C, Unit](Offload[F, C](() => thunk))
 
-    def background[A](thunk: => Free[C, Unit]): Free[C, Cancellable[F]] =
+    def background(thunk: => Free[C, Unit]): Free[C, Cancellable[F]] =
       Free.inject[[x] =>> FlowOp[F, x], C, Cancellable[F]](Background[F, C](() => thunk))
 
     /** Deprecated alias for [[offload]]. The old name suggested inline waiting semantics that are not actually
@@ -518,7 +517,7 @@ object Dsl:
       "Use offload(...) instead. blocking(...) starts work in the background and only gates the next mailbox event; it does not wait inline before the next ++ step.",
       since = "2026-05"
     )
-    def blocking[A](thunk: => Free[C, A]): Free[C, Unit] =
+    def blocking(thunk: => Free[C, Unit]): Free[C, Unit] =
       offload(thunk)
 
     /** Aborts the program with `error`. Subsequent steps are skipped unless the error is caught by [[handleError]].
