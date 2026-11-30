@@ -2,7 +2,7 @@ package io.parapet.dsl
 
 import io.parapet
 import io.parapet.annotations.developerApi
-import io.parapet.effect.Fiber
+import io.parapet.effect.{Cancellable, Fiber}
 import io.parapet.runtime.Scope
 import io.parapet.*
 
@@ -11,8 +11,8 @@ import scala.concurrent.duration.FiniteDuration
 /** The parapet process DSL: an algebra of effectful operations a [[Process]] can perform.
   *
   * Programs are built as values of [[Dsl.DslF]] using the operators on [[Dsl.FlowOps]] (sending events, forking fibers,
-  * racing concurrent computations, etc.) and later interpreted by the runtime via [[io.parapet.runtime.DslInterpreter]] into the user's
-  * effect type `F[_]`.
+  * racing concurrent computations, etc.) and later interpreted by the runtime via [[io.parapet.runtime.DslInterpreter]]
+  * into the user's effect type `F[_]`.
   *
   * Encoding the DSL as a free monad over [[Dsl.FlowOp]] means programs are just data - inspectable, composable, and
   * decoupled from any particular effect runtime. The same program runs on any effect type that provides the core
@@ -29,8 +29,8 @@ object Dsl:
     */
   type DslF[F[_], A] = Free[[x] =>> Dsl[F, x], A]
 
-  /** Root of the algebra. Each `FlowOp` is an instruction the [[io.parapet.runtime.DslInterpreter]] knows how to run; user code does not
-    * normally pattern-match on these directly.
+  /** Root of the algebra. Each `FlowOp` is an instruction the [[io.parapet.runtime.DslInterpreter]] knows how to run;
+    * user code does not normally pattern-match on these directly.
     */
   sealed trait FlowOp[F[_], A]
 
@@ -76,6 +76,8 @@ object Dsl:
     */
   final case class Fork[F[_], G[_], A](flow: Free[G, A], codec: Option[parapet.Codec[A]]) extends FlowOp[F, Fiber[F, A]]
 
+  final case class Background[F[_], G[_]](body: () => Free[G, Unit]) extends FlowOp[F, Cancellable[F]]
+
   /** Registers `child` as a sub-process of `parent`, integrating it into the supervision graph.
     */
   final case class Register[F[_]](parent: ProcessRef.Unknown, child: parapet.Process[F, ?]) extends FlowOp[F, Unit]
@@ -105,6 +107,7 @@ object Dsl:
     *   - the current handler flow continues immediately
     *   - the process does not accept its next mailbox event until all offloaded work completes
     */
+  // why A, not Unit
   final case class Offload[F[_], G[_], A](body: () => Free[G, A]) extends FlowOp[F, Unit]
 
   /** Aborts the program with `error`. */
@@ -504,6 +507,9 @@ object Dsl:
       */
     def offload[A](thunk: => Free[C, A]): Free[C, Unit] =
       Free.inject[[x] =>> FlowOp[F, x], C, Unit](Offload[F, C, A](() => thunk))
+
+    def background[A](thunk: => Free[C, Unit]): Free[C, Cancellable[F]] =
+      Free.inject[[x] =>> FlowOp[F, x], C, Cancellable[F]](Background[F, C](() => thunk))
 
     /** Deprecated alias for [[offload]]. The old name suggested inline waiting semantics that are not actually
       * provided.

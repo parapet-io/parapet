@@ -3,13 +3,15 @@ package io.parapet.runtime
 import io.parapet.dsl.Dsl.*
 import io.parapet.dsl.{Dsl, FunctionK, ~>}
 import io.parapet.effect.Monad.*
-import io.parapet.effect.{Deferred, Effect, EffectFiber, Fiber, Outcome}
+import io.parapet.effect.{Cancellable, Deferred, Effect, EffectFiber, Fiber, Outcome}
 import io.parapet.exceptions.{RecordedEffectException, RecoveryContractViolation}
 import io.parapet.journal.effect.{EffectEntry, EffectKey, EffectOutcome, FailureData, PathSegment}
 import io.parapet.runtime.Context.ProcessState
 import io.parapet.runtime.Scheduler.{Deliver, ProcessQueueIsFull}
 import io.parapet.runtime.Scope
 import io.parapet.{Codec, Event, Process, ProcessRef}
+
+import java.util.UUID
 import java.util.concurrent.atomic.{AtomicInteger, AtomicReference}
 import scala.util.{Failure, Success, Try}
 
@@ -153,6 +155,7 @@ object DslInterpreter:
                     case None        => refuse("fork has no codec for its value, so its end cannot be recorded")
                     case Some(codec) =>
                       for
+                        done <- Deferred[F, Either[Throwable, Unit]]()
                         // The parent takes the number before the body starts, so the body's prefix does not depend
                         // on which fiber runs first.
                         key   <- effect.delay(nextKey(prefix, counter, PathSegment.Kind.Fork))
@@ -160,14 +163,24 @@ object DslInterpreter:
                           processState.process.ref,
                           key,
                           codec.asInstanceOf[Codec[Any]],
-                          body.foldMap(branch(key))
+                          effect.guarantee(body.foldMap(branch(key)))(
+                            done.complete(Right(())).void
+                          ) // we don't need to report errors and propagate it the scheduler. same applies to offload
                         )
+                        _ <- processState.fibers.add(fiber, done)
                       yield Fiber.RuntimeFiber(fiber).asInstanceOf[A]
 
                 case Recording.Off =>
-                  effect
-                    .start(body.foldMap(off))
-                    .map(fiber => Fiber.RuntimeFiber(fiber).asInstanceOf[A])
+                  for {
+                    done  <- Deferred[F, Either[Throwable, Unit]]()
+                    fiber <- effect
+                      .start(
+                        effect.guarantee(body.foldMap(off))(
+                          done.complete(Right(())).void
+                        )
+                      ) // we don't need to report errors and propagate it the scheduler. same applies to offload
+                    _ <- processState.fibers.add(fiber, done)
+                  } yield Fiber.RuntimeFiber(fiber).asInstanceOf[A]
 
             case delay: Delay[F] =>
               if context.replaying then effect.pure(()) else effect.sleep(delay.duration)
@@ -231,8 +244,23 @@ object DslInterpreter:
                     .handleErrorWith(error => effect.pure(Left(error)))
                     .flatMap(outcome => done.complete(outcome).void)
                 ) // fixme cancellation can happen during flaMap, so fiber is not registered and canceled
-                _ <- processState.offloads.add(fiber, done)
+                _ <- processState.fibers.add(fiber, done)
               yield ().asInstanceOf[A]
+
+            case Background(_) if context.replaying =>
+              effect.pure(().asInstanceOf[A])
+
+            case Background(body) =>
+              val id = UUID.randomUUID().toString
+              for {
+                fiber <- effect
+                  .start(
+                    effect.guarantee(body().asInstanceOf[DslF[F, Any]].foldMap(off))(
+                      effect.delay(println("completed")) >> processState.background.remove(id)
+                    )
+                  )
+                _ <- processState.background.add(id, fiber)
+              } yield Fiber.RuntimeFiber(fiber).asInstanceOf[A]
 
             case Register(parent, process: Process[F, ?] @unchecked) =>
               if context.replaying then context.register(parent, process).void

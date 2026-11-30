@@ -454,7 +454,7 @@ object Scheduler:
                 if task.envelope.event.isInstanceOf[Scheduler.Inbox.type] then step(remaining)
                 else
                   onConsume(processState, task.envelope).flatMap(deliver(processState, task, _)) >>
-                    processState.hasOffloads.flatMap {
+                    processState.hasFibers.flatMap {
                       case true  => waitForCompletion(task, processState)
                       case false => maybeSnapshot(processState, drained = false) >> step(remaining - 1)
                     }
@@ -629,14 +629,14 @@ object Scheduler:
 
       private def waitForCompletion(deliver: Deliver[F], processState: ProcessState[F]): F[Unit] =
         for
-          offloadCount <- processState.offloads.size
+          offloadCount <- processState.fibers.size
           _            <- logger.debug(
             s"worker[$name]::waits for completion of $offloadCount offloaded operations. process: ${processState.process.ref}"
           )
           _ <- effect.start(
             effect.guarantee(
               runEffect(
-                processState.offloads.waitForCompletion,
+                processState.fibers.waitForCompletion,
                 deliver.envelope,
                 processState,
                 error =>
@@ -653,7 +653,7 @@ object Scheduler:
             ) {
               logger.debug(
                 s"worker[$name]:: $offloadCount offloaded operations completed. process: ${processState.process.ref}"
-              ) >> processState.offloads.clear >> releaseAndNotify(processState)
+              ) >> processState.fibers.clear >> releaseAndNotify(processState)
             }
           )
         yield ()
@@ -796,23 +796,24 @@ object Scheduler:
             processState.stop().flatMap {
               case true =>
                 stopChildProcesses >>
-                  processState.offloads.cancelAll >>
-                  Effect
-                    .observeOutcome(
-                      deliverStopEvent(
-                        sender,
-                        processState,
-                        interpreter,
-                        scope,
-                        Recording.Off
-                      )
+                  processState.fibers.cancelAll >>
+                  processState.background.cancelAndClear
+                Effect
+                  .observeOutcome(
+                    deliverStopEvent(
+                      sender,
+                      processState,
+                      interpreter,
+                      scope,
+                      Recording.Off
                     )
-                    .flatMap {
-                      case Outcome.Succeeded(()) => effect.pure(())
-                      case Outcome.Failed(error) => onError(receiver, error)
-                      case Outcome.Canceled()    =>
-                        logger.debug(s"process: '$receiver' canceled its stop handler")
-                    } >>
+                  )
+                  .flatMap {
+                    case Outcome.Succeeded(()) => effect.pure(())
+                    case Outcome.Failed(error) => onError(receiver, error)
+                    case Outcome.Canceled()    =>
+                      logger.debug(s"process: '$receiver' canceled its stop handler")
+                  } >>
                   logger.debug(s"process: '$receiver' has been stopped") >>
                   effect.pure(true)
               case false =>

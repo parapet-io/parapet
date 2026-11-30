@@ -116,7 +116,10 @@ class EffectJournalIntgSpec extends AnyFunSuite with BasicParIOSpec:
     val records = readEffects(dir, ref)
     val seq     = deliverySeqOf(records)
     records match
-      case Vector(EffectEntry(leaf, EffectOutcome.Failure(leafData)), EffectEntry(fork, EffectOutcome.Failure(forkData))) =>
+      case Vector(
+            EffectEntry(leaf, EffectOutcome.Failure(leafData)),
+            EffectEntry(fork, EffectOutcome.Failure(forkData))
+          ) =>
         leaf shouldBe forkLeafKey(seq, 1, 1)
         fork shouldBe forkKey(seq, 1)
         leafData.exceptionType shouldBe "java.io.IOException"
@@ -232,12 +235,12 @@ object EffectJournalIntgSpec:
   given Codec[Command] with
     def encode(command: Command): Try[Array[Byte]] = Try {
       command match
-        case Twice(n)      => ByteBuffer.allocate(5).put(1.toByte).putInt(n).array()
-        case Fail(message) => Array(2.toByte) ++ message.getBytes(UTF_8)
-        case Unencodable         => Array(3.toByte)
-        case Touch       => Array(4.toByte)
-        case ForkValue   => Array(5.toByte)
-        case ForkFailure => Array(6.toByte)
+        case Twice(n)        => ByteBuffer.allocate(5).put(1.toByte).putInt(n).array()
+        case Fail(message)   => Array(2.toByte) ++ message.getBytes(UTF_8)
+        case Unencodable     => Array(3.toByte)
+        case Touch           => Array(4.toByte)
+        case ForkValue       => Array(5.toByte)
+        case ForkFailure     => Array(6.toByte)
         case ForkCancel      => Array(7.toByte)
         case UnencodableFork => Array(8.toByte)
     }

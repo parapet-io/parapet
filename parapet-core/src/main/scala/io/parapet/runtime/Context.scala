@@ -19,6 +19,8 @@ import scala.jdk.CollectionConverters.*
 import scala.util.{Failure, Success}
 import io.parapet.journal.effect.EffectKey
 
+import java.util.concurrent.{ConcurrentHashMap, ConcurrentLinkedQueue}
+
 /** The runtime state for a single parapet application: registry of running processes, supervision graph, event log, and
   * a handle to the [[Scheduler]] that drives them.
   *
@@ -355,7 +357,7 @@ object Context:
   /** Pairs an offloaded operation with the [[Deferred]] that records how it completed.
     */
   final private case class OffloadHandle[F[_]](
-      fiber: EffectFiber[F, Unit],
+      fiber: EffectFiber[F, ?],
       completion: Deferred[F, Either[Throwable, Unit]]
   )
 
@@ -363,12 +365,12 @@ object Context:
     *
     * The scheduler tracks them so it can wait for completion before releasing the process lock.
     */
-  final class OffloadTracker[F[_]](using effect: Effect[F]):
+  final class FiberTracker[F[_]](using effect: Effect[F]):
     private val signals = new AtomicReference[List[OffloadHandle[F]]](Nil)
 
     /** Add offloaded operation to tracking.
       */
-    def add(fiber: EffectFiber[F, Unit], completion: Deferred[F, Either[Throwable, Unit]]): F[Unit] =
+    def add(fiber: EffectFiber[F, ?], completion: Deferred[F, Either[Throwable, Unit]]): F[Unit] =
       effect.delay {
         signals.updateAndGet(list => list :+ OffloadHandle(fiber, completion))
         ()
@@ -403,6 +405,26 @@ object Context:
         _ <- Monad.sequenceDiscard(signals.get().map(_.completion.complete(Right(())).void))
       yield ()
 
+  final class BackgroundTracker[F[_]](using effect: Effect[F]) {
+    private val tasks = ConcurrentHashMap[String, EffectFiber[F, ?]]()
+
+    def add(id: String, fiber: EffectFiber[F, ?]): F[Unit] =
+      effect.delay(println(s"add $id")) >>
+        effect.delay(tasks.put(id, fiber))
+
+    def remove(id: String): F[Unit] =
+      effect.delay(println(s"remove $id")) >>
+        effect.delay(tasks.remove(id))
+
+    def cancelAll: F[Unit] =
+      Monad.sequenceDiscard(tasks.values().asScala.map(_.cancel))
+
+    def clear: F[Unit] =
+      effect.delay(tasks.clear())
+
+    def cancelAndClear: F[Unit] = cancelAll >> clear
+  }
+
   /** Per-process runtime state held by the [[Context]].
     *
     * Wraps the mailbox `queue`, the user-defined [[Process]] instance, and the lifecycle flags ([[terminate]] /
@@ -422,11 +444,12 @@ object Context:
       clock: Clock
   )(using effect: Effect[F]):
 
-    private val terminatedRef  = new AtomicBoolean(false)
-    private val stoppedRef     = new AtomicBoolean(false)
-    private val suspendedRef   = new AtomicBoolean(false)
-    private val offloadTracker = new OffloadTracker[F]
-    private val processLock    = new ProcessState.ProcessLock[F]
+    private val terminatedRef     = new AtomicBoolean(false)
+    private val stoppedRef        = new AtomicBoolean(false)
+    private val suspendedRef      = new AtomicBoolean(false)
+    private val fiberTracker      = new FiberTracker[F]
+    private val backgroundTracker = new BackgroundTracker[F]()
+    private val processLock       = new ProcessState.ProcessLock[F]
 
     /** Snapshot-cadence bookkeeping.
       */
@@ -439,8 +462,11 @@ object Context:
     val replayable: Boolean = process.isInstanceOf[Replayable]
 
     /** Bookkeeping for offloaded operations spawned by this process. */
-    def offloads: OffloadTracker[F] =
-      offloadTracker
+    def fibers: FiberTracker[F] =
+      fiberTracker
+
+    def background: BackgroundTracker[F] =
+      backgroundTracker
 
     /** Non-blocking enqueue; returns `false` when the mailbox is full. */
     def tryPut(task: Task[F]): F[Boolean] =
@@ -472,8 +498,8 @@ object Context:
       effect.pure(stoppedRef.get())
 
     /** True if the process has any in-flight offloaded operations. */
-    def hasOffloads: F[Boolean] =
-      offloads.size.map(_ > 0)
+    def hasFibers: F[Boolean] =
+      fibers.size.map(_ > 0)
 
     /** True if a worker currently holds the per-process lock. */
     def acquired: F[Boolean] =

@@ -7,7 +7,7 @@ import io.parapet.dsl.Dsl.{DslF, WithDsl}
   *
   * Returned from [[Dsl.FlowOps.fork]]. Use [[join]] to await its result, or [[cancel]] to stop it before completion.
   */
-trait Fiber[F[_], A]:
+trait Fiber[F[_], A] extends Cancellable[F]:
   /** Suspends until the fiber completes and returns its terminal outcome. */
   def join: DslF[F, Outcome[A]]
 
