@@ -1,7 +1,7 @@
 package io.parapet.runtime
 
 import io.parapet.dsl.Dsl.*
-import io.parapet.dsl.{Dsl, FunctionK, ~>}
+import io.parapet.dsl.{Dsl, Free, FunctionK, ~>}
 import io.parapet.effect.Monad.*
 import io.parapet.effect.{Cancellable, Deferred, Effect, EffectFiber, Fiber, Outcome}
 import io.parapet.exceptions.{RecordedEffectException, RecoveryContractViolation}
@@ -106,6 +106,17 @@ object DslInterpreter:
       def branch(key: EffectKey): ([x] =>> FlowOp[F, x]) ~> F =
         interpretIn(sender, processState, scope, Recording.Branch(key), new AtomicInteger(0))
 
+      // Starts a fiber that holds the process lock until it ends. A cancel cannot land between the start and the
+      // tracking, so no such fiber runs untracked.
+      def startTracked[B](start: F[EffectFiber[F, B]]): F[EffectFiber[F, B]] =
+        effect.uncancellable(_ => start.flatMap(fiber => processState.fibers.add(fiber).map(_ => fiber)))
+
+      // Nothing waits for the outcome of `work`, so its failure is logged.
+      def logFailure(what: String, work: F[Unit]): F[Unit] =
+        work.handleErrorWith(error =>
+          effect.delay(logger.error(s"$what of process ${processState.process.ref} failed", error))
+        )
+
       new FunctionK[[x] =>> FlowOp[F, x], F]:
         def apply[A](fa: FlowOp[F, A]): F[A] =
           fa match
@@ -155,32 +166,18 @@ object DslInterpreter:
                     case None        => refuse("fork has no codec for its value, so its end cannot be recorded")
                     case Some(codec) =>
                       for
-                        done <- Deferred[F, Either[Throwable, Unit]]()
                         // The parent takes the number before the body starts, so the body's prefix does not depend
                         // on which fiber runs first.
                         key   <- effect.delay(nextKey(prefix, counter, PathSegment.Kind.Fork))
-                        fiber <- startRecordedFork(
-                          processState.process.ref,
-                          key,
-                          codec.asInstanceOf[Codec[Any]],
-                          effect.guarantee(body.foldMap(branch(key)))(
-                            done.complete(Right(())).void
-                          ) // we don't need to report errors and propagate it the scheduler. same applies to offload
+                        fiber <- startTracked(effect.start(body.foldMap(branch(key))))
+                      yield Fiber
+                        .RuntimeFiber(
+                          recordedFork(processState.process.ref, key, codec.asInstanceOf[Codec[Any]], fiber)
                         )
-                        _ <- processState.fibers.add(fiber, done)
-                      yield Fiber.RuntimeFiber(fiber).asInstanceOf[A]
+                        .asInstanceOf[A]
 
                 case Recording.Off =>
-                  for {
-                    done  <- Deferred[F, Either[Throwable, Unit]]()
-                    fiber <- effect
-                      .start(
-                        effect.guarantee(body.foldMap(off))(
-                          done.complete(Right(())).void
-                        )
-                      ) // we don't need to report errors and propagate it the scheduler. same applies to offload
-                    _ <- processState.fibers.add(fiber, done)
-                  } yield Fiber.RuntimeFiber(fiber).asInstanceOf[A]
+                  startTracked(effect.start(body.foldMap(off))).map(fiber => Fiber.RuntimeFiber(fiber).asInstanceOf[A])
 
             case delay: Delay[F] =>
               if context.replaying then effect.pure(()) else effect.sleep(delay.duration)
@@ -234,33 +231,30 @@ object DslInterpreter:
               effect.pure(().asInstanceOf[A])
 
             case Offload(body) =>
-              for
-                done  <- Deferred[F, Either[Throwable, Unit]]()
-                fiber <- effect.startBlocking(
-                  body()
-                    .asInstanceOf[DslF[F, Any]]
-                    .foldMap(off)
-                    .map(_ => Right(()))
-                    .handleErrorWith(error => effect.pure(Left(error)))
-                    .flatMap(outcome => done.complete(outcome).void)
-                ) // fixme cancellation can happen during flaMap, so fiber is not registered and canceled
-                _ <- processState.fibers.add(fiber, done)
-              yield ().asInstanceOf[A]
+              val offloaded = logFailure("offload", body().asInstanceOf[DslF[F, Unit]].foldMap(off))
+              startTracked(effect.startBlocking(offloaded)).map(_ => ().asInstanceOf[A])
 
             case Background(_) if context.replaying =>
-              effect.pure(().asInstanceOf[A])
+              effect.pure(NotStarted.asInstanceOf[A])
 
             case Background(body) =>
-              val id = UUID.randomUUID().toString
-              for {
-                fiber <- effect
-                  .start(
-                    effect.guarantee(body().asInstanceOf[DslF[F, Any]].foldMap(off))(
-                      effect.delay(println("completed")) >> processState.background.remove(id)
-                    )
-                  )
-                _ <- processState.background.add(id, fiber)
-              } yield Fiber.RuntimeFiber(fiber).asInstanceOf[A]
+              val id   = UUID.randomUUID().toString
+              val jobs = processState.background
+              val job  = logFailure("background job", body().asInstanceOf[DslF[F, Unit]].foldMap(off))
+              for
+                tracked <- Deferred[F, Unit]()
+                // The job waits until it is tracked, so it cannot end, and leave the tracker, before it is in it.
+                fiber <- effect.uncancellable(_ =>
+                  effect
+                    .start(effect.guarantee(tracked.get >> job)(jobs.remove(id)))
+                    .flatMap(fiber => jobs.add(id, fiber) >> tracked.complete(()).map(_ => fiber))
+                )
+              yield Fiber
+                .RuntimeFiber(new EffectFiber[F, Unit]:
+                  def join: F[Outcome[Unit]] = fiber.join
+                  // A job cancelled before it starts runs no finalizer, so the cancel removes it.
+                  def cancel: F[Unit] = fiber.cancel >> jobs.remove(id))
+                .asInstanceOf[A]
 
             case Register(parent, process: Process[F, ?] @unchecked) =>
               if context.replaying then context.register(parent, process).void
@@ -381,35 +375,38 @@ object DslInterpreter:
     private def nextKey(prefix: EffectKey, counter: AtomicInteger, kind: PathSegment.Kind): EffectKey =
       EffectKey(prefix.deliverySeq, prefix.path :+ PathSegment(counter.incrementAndGet(), kind))
 
-    // A fork whose outcome is recorded at `key` by the first of `join` and `cancel` to see it. Both wait for the fiber
-    // to end, so the record is the outcome `join` returns. A fork nobody joins or cancels records no outcome.
-    private def startRecordedFork(
+    // The fork running on `fiber`, with its outcome recorded at `key` by the first of `join` and `cancel` to see it.
+    // Both wait for the fiber to end, so the record is the outcome `join` returns. A fork nobody joins or cancels
+    // records no outcome.
+    private def recordedFork(
         process: ProcessRef.Unknown,
         key: EffectKey,
         codec: Codec[Any],
-        body: F[Any]
-    ): F[EffectFiber[F, Any]] =
-      effect.start(body).map { fiber =>
-        val end = new AtomicReference[Option[Outcome[Any]]](None)
+        fiber: EffectFiber[F, Any]
+    ): EffectFiber[F, Any] =
+      val end = new AtomicReference[Option[Outcome[Any]]](None)
 
-        // Records `outcome` unless it is recorded already, and returns it as live `join` returns it.
-        def record(outcome: Outcome[Any]): F[Outcome[Any]] =
-          val recorded: F[(EffectEntry, Outcome[Any])] = outcome match
-            case Outcome.Canceled()       => effect.pure((EffectEntry(key, EffectOutcome.Cancelled()), outcome))
-            case Outcome.Succeeded(value) => entryOfSuccess(process, key, value, codec).map((_, outcome))
-            case Outcome.Failed(error)    =>
-              entryOfError(process, key, error).map((_, Outcome.Failed(recordedException(error))))
-          recorded.flatMap { (entry, live) =>
-            effect.delay(end.compareAndExchange(None, Some(live))).flatMap {
-              case None           => context.admitEffect(process, entry).map(_ => live)
-              case Some(previous) => effect.pure(previous)
-            }
+      // Records `outcome` unless it is recorded already, and returns it as live `join` returns it.
+      def record(outcome: Outcome[Any]): F[Outcome[Any]] =
+        val recorded: F[(EffectEntry, Outcome[Any])] = outcome match
+          case Outcome.Canceled()       => effect.pure((EffectEntry(key, EffectOutcome.Cancelled()), outcome))
+          case Outcome.Succeeded(value) => entryOfSuccess(process, key, value, codec).map((_, outcome))
+          case Outcome.Failed(error)    =>
+            entryOfError(process, key, error).map((_, Outcome.Failed(recordedException(error))))
+        recorded.flatMap { (entry, live) =>
+          effect.delay(end.compareAndExchange(None, Some(live))).flatMap {
+            case None           => context.admitEffect(process, entry).map(_ => live)
+            case Some(previous) => effect.pure(previous)
           }
+        }
 
-        new EffectFiber[F, Any]:
-          def join: F[Outcome[Any]] = fiber.join.flatMap(record)
-          def cancel: F[Unit]       = fiber.cancel >> join.void
-      }
+      new EffectFiber[F, Any]:
+        def join: F[Outcome[Any]] = fiber.join.flatMap(record)
+        def cancel: F[Unit]       = fiber.cancel >> join.void
+
+    // The handle of a background job at replay, where the job is not started: its cancel does nothing.
+    private val NotStarted: Cancellable[F] = new Cancellable[F]:
+      def cancel: DslF[F, Unit] = Free.pure(())
 
     private def attempt[A](fa: F[A]): F[Either[Throwable, A]] =
       fa.map[Either[Throwable, A]](Right(_)).handleErrorWith(error => effect.pure(Left(error)))

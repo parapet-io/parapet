@@ -455,7 +455,7 @@ object Scheduler:
                 else
                   onConsume(processState, task.envelope).flatMap(deliver(processState, task, _)) >>
                     processState.hasFibers.flatMap {
-                      case true  => waitForCompletion(task, processState)
+                      case true  => waitForCompletion(processState)
                       case false => maybeSnapshot(processState, drained = false) >> step(remaining - 1)
                     }
               case Some(task) =>
@@ -627,32 +627,17 @@ object Scheduler:
               }
             }
 
-      private def waitForCompletion(deliver: Deliver[F], processState: ProcessState[F]): F[Unit] =
+      private def waitForCompletion(processState: ProcessState[F]): F[Unit] =
         for
-          offloadCount <- processState.fibers.size
-          _            <- logger.debug(
-            s"worker[$name]::waits for completion of $offloadCount offloaded operations. process: ${processState.process.ref}"
+          fiberCount <- processState.fibers.size
+          _          <- logger.debug(
+            s"worker[$name]::waits for $fiberCount forks and offloads to end. process: ${processState.process.ref}"
           )
+          // Nothing is reported from here: a fork's outcome goes to its `join`, and an offload logs its failure.
           _ <- effect.start(
-            effect.guarantee(
-              runEffect(
-                processState.fibers.waitForCompletion,
-                deliver.envelope,
-                processState,
-                error =>
-                  handleError(
-                    processState.process,
-                    deliver.envelope,
-                    context,
-                    interpreter,
-                    deliver.envelope.causalScope,
-                    error,
-                    logger
-                  )
-              )
-            ) {
+            effect.guarantee(processState.fibers.waitForCompletion) {
               logger.debug(
-                s"worker[$name]:: $offloadCount offloaded operations completed. process: ${processState.process.ref}"
+                s"worker[$name]:: forks and offloads ended. process: ${processState.process.ref}"
               ) >> processState.fibers.clear >> releaseAndNotify(processState)
             }
           )
@@ -797,23 +782,23 @@ object Scheduler:
               case true =>
                 stopChildProcesses >>
                   processState.fibers.cancelAll >>
-                  processState.background.cancelAndClear
-                Effect
-                  .observeOutcome(
-                    deliverStopEvent(
-                      sender,
-                      processState,
-                      interpreter,
-                      scope,
-                      Recording.Off
+                  processState.background.cancelAndClear >>
+                  Effect
+                    .observeOutcome(
+                      deliverStopEvent(
+                        sender,
+                        processState,
+                        interpreter,
+                        scope,
+                        Recording.Off
+                      )
                     )
-                  )
-                  .flatMap {
-                    case Outcome.Succeeded(()) => effect.pure(())
-                    case Outcome.Failed(error) => onError(receiver, error)
-                    case Outcome.Canceled()    =>
-                      logger.debug(s"process: '$receiver' canceled its stop handler")
-                  } >>
+                    .flatMap {
+                      case Outcome.Succeeded(()) => effect.pure(())
+                      case Outcome.Failed(error) => onError(receiver, error)
+                      case Outcome.Canceled()    =>
+                        logger.debug(s"process: '$receiver' canceled its stop handler")
+                    } >>
                   logger.debug(s"process: '$receiver' has been stopped") >>
                   effect.pure(true)
               case false =>

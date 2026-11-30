@@ -70,6 +70,10 @@ class EffectJournalIntgSpec extends AnyFunSuite with BasicParIOSpec:
           outcome <- fiber.join
           _       <- eval(events.add(ref, Joined(outcome.toString)))
         yield ()
+      case SlowFork =>
+        fork(suspend(ParIO.sleep(200.millis)) ++ suspend(ct.delay(1))).void
+      case BackgroundSuspend =>
+        background(suspend(ct.delay(1)).void ++ eval(events.add(ref, Touched))).void
 
   test("a suspend of Unit is recorded, with no bytes for its value") {
     val dir    = Files.createTempDirectory("effect-journal-intg")
@@ -162,6 +166,36 @@ class EffectJournalIntgSpec extends AnyFunSuite with BasicParIOSpec:
     records.init.foreach(_ shouldBe EffectEntry(forkLeafKey(seq, 1, 1), EffectOutcome.Cancelled()))
   }
 
+  test("a fork the handler does not join holds the next delivery, so its records come before that delivery's") {
+    val dir    = Files.createTempDirectory("effect-journal-intg")
+    val ref    = ProcessRef[Event]("effects-slow-fork")
+    val events = new EventStore[ParIO, Event]
+    val driver = onStart(SlowFork ~> ref ++ Touch ~> ref)
+
+    unsafeRun(events.await(1, createApp(ct.pure(Seq(new Recorded(ref, events), driver)), config0 = journalOn(dir)).run))
+
+    events.get(ref) shouldBe Seq(Touched)
+    readEffects(dir, ref) match
+      case Vector(EffectEntry(first, _), EffectEntry(second, _), EffectEntry(touch, _)) =>
+        first shouldBe forkLeafKey(first.deliverySeq, 1, 1)
+        second shouldBe forkLeafKey(first.deliverySeq, 1, 2)
+        touch shouldBe suspendKey(touch.deliverySeq, 1)
+        touch.deliverySeq should be > first.deliverySeq
+      case other => fail(s"expected the fork's two leaves, then the next delivery's suspend, got $other")
+  }
+
+  test("a background job records nothing") {
+    val dir    = Files.createTempDirectory("effect-journal-intg")
+    val ref    = ProcessRef[Event]("effects-background")
+    val events = new EventStore[ParIO, Event]
+    val driver = onStart(BackgroundSuspend ~> ref)
+
+    unsafeRun(events.await(1, createApp(ct.pure(Seq(new Recorded(ref, events), driver)), config0 = journalOn(dir)).run))
+
+    events.get(ref) shouldBe Seq(Touched)
+    Files.exists(logDirectory(dir, ref)) shouldBe false
+  }
+
   test("the outcomes of suspend are recorded under the seq of their delivery, numbered in the order they ran") {
     val dir    = Files.createTempDirectory("effect-journal-intg")
     val ref    = ProcessRef[Event]("effects-twice")
@@ -226,6 +260,8 @@ object EffectJournalIntgSpec:
   case object ForkFailure                extends Command
   case object ForkCancel                 extends Command
   case object UnencodableFork            extends Command
+  case object SlowFork                   extends Command
+  case object BackgroundSuspend          extends Command
 
   final case class Result(n: Int)          extends Event
   final case class Caught(error: String)   extends Event
@@ -235,14 +271,16 @@ object EffectJournalIntgSpec:
   given Codec[Command] with
     def encode(command: Command): Try[Array[Byte]] = Try {
       command match
-        case Twice(n)        => ByteBuffer.allocate(5).put(1.toByte).putInt(n).array()
-        case Fail(message)   => Array(2.toByte) ++ message.getBytes(UTF_8)
-        case Unencodable     => Array(3.toByte)
-        case Touch           => Array(4.toByte)
-        case ForkValue       => Array(5.toByte)
-        case ForkFailure     => Array(6.toByte)
-        case ForkCancel      => Array(7.toByte)
-        case UnencodableFork => Array(8.toByte)
+        case Twice(n)          => ByteBuffer.allocate(5).put(1.toByte).putInt(n).array()
+        case Fail(message)     => Array(2.toByte) ++ message.getBytes(UTF_8)
+        case Unencodable       => Array(3.toByte)
+        case Touch             => Array(4.toByte)
+        case ForkValue         => Array(5.toByte)
+        case ForkFailure       => Array(6.toByte)
+        case ForkCancel        => Array(7.toByte)
+        case UnencodableFork   => Array(8.toByte)
+        case SlowFork          => Array(9.toByte)
+        case BackgroundSuspend => Array(10.toByte)
     }
     def decode(buffer: ByteBuffer): Try[Command] = Try {
       buffer.get() match
@@ -257,6 +295,8 @@ object EffectJournalIntgSpec:
         case 6     => ForkFailure
         case 7     => ForkCancel
         case 8     => UnencodableFork
+        case 9     => SlowFork
+        case 10    => BackgroundSuspend
         case other => throw new IllegalArgumentException(s"unknown command tag $other")
     }
 

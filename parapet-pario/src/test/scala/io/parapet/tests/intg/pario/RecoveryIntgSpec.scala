@@ -294,6 +294,42 @@ class RecoveryIntgSpec extends AnyFunSuite with BasicParIOSpec:
     after shouldBe before // replay recorded nothing new
   }
 
+  test("a replayed delivery does not start its background job, and the job's handle does nothing") {
+    val dir    = Files.createTempDirectory("recovery-background")
+    val ref    = ProcessRef[Event]("rec-background")
+    val config = ParConfig.default.copy(journal = JournalConfig(enabled = true, dataDir = dir.toString, batchSize = 1))
+
+    // Starts a job on each Add and cancels it at once; the job counts its runs.
+    def starter(store: EventStore[ParIO, Event], runs: AtomicInteger): Process[ParIO, Add] =
+      new Process[ParIO, Add] with Replayable:
+        override val ref: ProcessRef[Event] = ProcessRef[Event]("rec-background")
+        def handle: Receive                 =
+          case Start  => eval(store.add(ref, StartedWith(0L)))
+          case Add(n) =>
+            for
+              job <- background(eval(runs.incrementAndGet()).void)
+              _   <- job.cancel
+              _   <- eval(store.add(ref, Acked(n.toLong)))
+            yield ()
+
+    // Run 1: one Add delivery is recorded.
+    val store1 = new EventStore[ParIO, Event]
+    unsafeRun(
+      store1.await(
+        2,
+        createApp(ct.pure(Seq(starter(store1, AtomicInteger()), onStart(Add(1) ~> ref))), config0 = config).run
+      )
+    )
+
+    // Run 2: the Add is replayed; its handler runs again, but the job does not, and cancelling it is a no-op.
+    val store2 = new EventStore[ParIO, Event]
+    val runs2  = AtomicInteger()
+    unsafeRun(store2.await(2, createApp(ct.pure(Seq(starter(store2, runs2), onStart(unit))), config0 = config).run))
+
+    store2.get(ref) shouldBe Seq(Acked(1L), StartedWith(0L))
+    runs2.get shouldBe 0
+  }
+
   test("a replayed sender does not re-emit its downstream sends") {
     val dir      = Files.createTempDirectory("recovery-suppress")
     val relayRef = ProcessRef[Event]("relay")

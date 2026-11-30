@@ -72,10 +72,12 @@ object Dsl:
     */
   final case class WithSender[F[_], G[_], A](f: ProcessRef[Event] => Free[G, A]) extends FlowOp[F, A]
 
-  /** Forks `flow` as a [[Fiber]] that runs concurrently; the fiber handle is returned for later join/cancel.
+  /** Forks `flow` as a [[Fiber]] that runs concurrently; the fiber handle is returned for later join/cancel. The
+    * process takes its next event once the fork has ended. See [[FlowOps.fork]].
     */
   final case class Fork[F[_], G[_], A](flow: Free[G, A], codec: Option[parapet.Codec[A]]) extends FlowOp[F, Fiber[F, A]]
 
+  /** Starts `body` as a background job that outlives the current event. See [[FlowOps.background]]. */
   final case class Background[F[_], G[_]](body: () => Free[G, Unit]) extends FlowOp[F, Cancellable[F]]
 
   /** Registers `child` as a sub-process of `parent`, integrating it into the supervision graph.
@@ -100,10 +102,10 @@ object Dsl:
   /** Evaluates a pure but lazy `A`. */
   final case class Eval[F[_], G[_], A](thunk: () => A) extends FlowOp[F, A]
 
-  /** Starts `body` on a background effect fiber while keeping the current handler flow running.
+  /** Starts `body` on the blocking pool while keeping the current handler flow running.
     *
     * Semantics:
-    *   - `body` is started on a background effect fiber
+    *   - `body` is started on a blocking effect fiber
     *   - the current handler flow continues immediately
     *   - the process does not accept its next mailbox event until all offloaded work completes
     */
@@ -288,7 +290,8 @@ object Dsl:
     ): Free[C, Unit] =
       Free.inject[[x] =>> FlowOp[F, x], C, Unit](Forward[F](() => event, receiver +: other))
 
-    /** Runs the given `flows` in parallel and returns their [[Fiber]] handles for later `join` / `cancel`.
+    /** Runs the given `flows` in parallel and returns their [[Fiber]] handles for later `join` / `cancel`. Each flow is
+      * a [[fork]], so the process takes its next event once they have all ended.
       *
       * Example:
       *
@@ -366,6 +369,14 @@ object Dsl:
 
     /** Executes `flow` asynchronously as a [[Fiber]]. The fiber runs concurrently and the returned handle can be
       * awaited via [[Fiber.join]] or cancelled.
+      *
+      * The fork belongs to the current event: the handler goes on at once, but the process takes its next event only
+      * once every fork the handler started has ended, joined or not, and the forks those forks started. A fork that
+      * never ends keeps the process from its next event; work that should outlive the event is [[background]].
+      *
+      * In a replayable process with the journal on, the operations inside the fork are recorded under its own key, and
+      * the first of `join` and `cancel` records how the fork ended there, with its value encoded with `codec`. Without
+      * a codec the fork fails with [[io.parapet.exceptions.RecoveryContractViolation]].
       *
       * Example:
       *
@@ -500,13 +511,26 @@ object Dsl:
       *   - later steps in the same handler flow may run immediately
       *   - the process will not accept its next mailbox event until all offloaded work completes
       *
-      * This differs from [[fork]] in one important way: a forked program is fully fire-and-forget, so the parent
-      * process keeps consuming new mailbox events while it runs. `offload` still gates the process before the next
-      * mailbox event.
+      * It differs from [[fork]] in three ways: it runs on the blocking pool, nothing inside it is recorded, and it
+      * returns no [[Fiber]]. It is skipped at replay, and a failure inside it is logged.
       */
     def offload(thunk: => Free[C, Unit]): Free[C, Unit] =
       Free.inject[[x] =>> FlowOp[F, x], C, Unit](Offload[F, C](() => thunk))
 
+    /** Starts `thunk` as a background job: the handler goes on at once, and the process takes its next event while the
+      * job runs. The job ends when `thunk` does, when it is cancelled through the returned handle, or when the process
+      * stops.
+      *
+      * Nothing inside the job is recorded, and it is not started at replay, where its handle does nothing. So after a
+      * restart no job is running: a process that needs one starts it again on [[io.parapet.Event.Start]], which comes
+      * after replay. A job reports back to its process with events, which are journaled. A failure inside it is logged.
+      *
+      * Example:
+      *
+      * {{{
+      * case Start => background(receiveLoop).void
+      * }}}
+      */
     def background(thunk: => Free[C, Unit]): Free[C, Cancellable[F]] =
       Free.inject[[x] =>> FlowOp[F, x], C, Cancellable[F]](Background[F, C](() => thunk))
 

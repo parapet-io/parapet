@@ -1,7 +1,7 @@
 package io.parapet.tests.intg
 
 import io.parapet.dsl.Dsl.DslF
-import io.parapet.Event.Start
+import io.parapet.Event.{Kill, Start, Stop}
 import io.parapet.tests.intg.DslSpec._
 import io.parapet.testutils.EventStore
 import io.parapet.{Event, Process, ProcessRef}
@@ -313,6 +313,148 @@ abstract class DslSpec[F[_]] extends AnyWordSpec with IntegrationSpec[F] {
 
         unsafeRun(eventStore.await(1, createApp(ct.pure(Seq(process))).run))
 
+      }
+    }
+  }
+
+  "A fork" when {
+    def record(eventStore: EventStore[F, Request], ref: ProcessRef[?], what: String): DslF[F, Unit] =
+      eval(eventStore.add(ref, Request(what)))
+
+    "the handler does not join it" should {
+      "keep the process from its next event until the fork ends" in {
+        val eventStore = new EventStore[F, Request]
+
+        val process = Process[F](ref => {
+          case Request("first") =>
+            fork(delay(300.millis) ++ record(eventStore, ref, "fork")).void ++ record(eventStore, ref, "first")
+          case Request("second") => record(eventStore, ref, "second")
+        })
+        val driver = onStart(Request("first") ~> process.ref ++ Request("second") ~> process.ref)
+
+        unsafeRun(eventStore.await(3, createApp(ct.pure(Seq(process, driver))).run))
+        eventStore.get(process.ref) shouldBe Seq(Request("first"), Request("fork"), Request("second"))
+      }
+    }
+
+    "it starts a fork of its own" should {
+      "keep the process from its next event until the inner fork ends too" in {
+        val eventStore = new EventStore[F, Request]
+
+        val process = Process[F](ref => {
+          case Request("first") =>
+            fork(fork(delay(300.millis) ++ record(eventStore, ref, "inner")).void).void ++
+              record(eventStore, ref, "first")
+          case Request("second") => record(eventStore, ref, "second")
+        })
+        val driver = onStart(Request("first") ~> process.ref ++ Request("second") ~> process.ref)
+
+        unsafeRun(eventStore.await(3, createApp(ct.pure(Seq(process, driver))).run))
+        eventStore.get(process.ref) shouldBe Seq(Request("first"), Request("inner"), Request("second"))
+      }
+    }
+
+    "cancelled right after it starts" should {
+      "let the process take its next event" in {
+        val eventStore = new EventStore[F, Request]
+
+        // Some of the cancels land before the fork starts, which then runs no finalizer.
+        val process = Process[F](ref => {
+          case Request("first") =>
+            (1 to 20).map(_ => fork(delay(1.hour)).flatMap(_.cancel)).reduce(_ ++ _) ++
+              record(eventStore, ref, "first")
+          case Request("second") => record(eventStore, ref, "second")
+        })
+        val driver = onStart(Request("first") ~> process.ref ++ Request("second") ~> process.ref)
+
+        unsafeRun(eventStore.await(2, createApp(ct.pure(Seq(process, driver))).run))
+        eventStore.get(process.ref) shouldBe Seq(Request("first"), Request("second"))
+      }
+    }
+
+    "its process stops" should {
+      "be cancelled" in {
+        val eventStore = new EventStore[F, Request]
+
+        val process = Process[F](ref => {
+          case Start => fork(dsl.guarantee(delay(1.hour), record(eventStore, ref, "fork cancelled"))).void
+          case Stop  => record(eventStore, ref, "stopped")
+        })
+        val driver = onStart(delay(200.millis) ++ Kill ~> process.ref)
+
+        unsafeRun(eventStore.await(2, createApp(ct.pure(Seq(process, driver))).run))
+        eventStore.get(process.ref) shouldBe Seq(Request("fork cancelled"), Request("stopped"))
+      }
+    }
+  }
+
+  "A background job" when {
+    def record(eventStore: EventStore[F, Request], ref: ProcessRef[?], what: String): DslF[F, Unit] =
+      eval(eventStore.add(ref, Request(what)))
+
+    "running" should {
+      "let the process take its next event" in {
+        val eventStore = new EventStore[F, Request]
+
+        val process = Process[F](ref => {
+          case Request("first") =>
+            background(delay(300.millis) ++ record(eventStore, ref, "job")).void ++ record(eventStore, ref, "first")
+          case Request("second") => record(eventStore, ref, "second")
+        })
+        val driver = onStart(Request("first") ~> process.ref ++ Request("second") ~> process.ref)
+
+        unsafeRun(eventStore.await(3, createApp(ct.pure(Seq(process, driver))).run))
+        eventStore.get(process.ref) shouldBe Seq(Request("first"), Request("second"), Request("job"))
+      }
+    }
+
+    "cancelled" should {
+      "end without finishing" in {
+        val eventStore = new EventStore[F, Request]
+
+        val process = Process[F](ref => { case Start =>
+          for
+            job <- background(delay(300.millis) ++ record(eventStore, ref, "job"))
+            _   <- job.cancel
+            _   <- delay(600.millis)
+            _   <- record(eventStore, ref, "done")
+          yield ()
+        })
+
+        unsafeRun(eventStore.await(1, createApp(ct.pure(Seq(process))).run))
+        eventStore.get(process.ref) shouldBe Seq(Request("done"))
+      }
+    }
+
+    "it fails" should {
+      "leave its process running" in {
+        val eventStore = new EventStore[F, Request]
+
+        val process = Process[F](ref => {
+          case Request("first") =>
+            background(raiseError(new RuntimeException("job failed"))).void ++ record(eventStore, ref, "first")
+          case Request("second") => record(eventStore, ref, "second")
+        })
+        val driver =
+          onStart(Request("first") ~> process.ref ++ delay(200.millis) ++ Request("second") ~> process.ref)
+
+        unsafeRun(eventStore.await(2, createApp(ct.pure(Seq(process, driver))).run))
+        eventStore.get(process.ref) shouldBe Seq(Request("first"), Request("second"))
+      }
+    }
+
+    "its process stops" should {
+      "be cancelled" in {
+        val eventStore = new EventStore[F, Request]
+
+        val process = Process[F](ref => {
+          case Start => background(dsl.guarantee(delay(1.hour), record(eventStore, ref, "job cancelled"))).void
+          case Stop  => record(eventStore, ref, "stopped")
+        })
+        val driver = onStart(delay(200.millis) ++ Kill ~> process.ref)
+
+        unsafeRun(eventStore.await(2, createApp(ct.pure(Seq(process, driver))).run))
+        eventStore.get(process.ref) shouldBe Seq(Request("job cancelled"), Request("stopped"))
       }
     }
   }

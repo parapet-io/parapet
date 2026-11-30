@@ -354,70 +354,59 @@ object Context:
         case Some(s) => build(s).map(Some(_))
         case None    => effect.raiseError(new IllegalStateException(s"$name is enabled but no storage was provided"))
 
-  /** Pairs an offloaded operation with the [[Deferred]] that records how it completed.
-    */
-  final private case class OffloadHandle[F[_]](
-      fiber: EffectFiber[F, ?],
-      completion: Deferred[F, Either[Throwable, Unit]]
-  )
-
-  /** Bookkeeping for offloaded operations spawned by a single process.
-    *
-    * The scheduler tracks them so it can wait for completion before releasing the process lock.
+  /** The fibers a delivery started that hold the process lock until they end: its forks and offloads. The scheduler
+    * waits for them before it releases the lock, then clears them.
     */
   final class FiberTracker[F[_]](using effect: Effect[F]):
-    private val signals = new AtomicReference[List[OffloadHandle[F]]](Nil)
+    // Newest first; the list only grows until it is cleared.
+    private val fibers = new AtomicReference[List[EffectFiber[F, ?]]](Nil)
 
-    /** Add offloaded operation to tracking.
-      */
-    def add(fiber: EffectFiber[F, ?], completion: Deferred[F, Either[Throwable, Unit]]): F[Unit] =
+    /** Tracks `fiber` until the tracker is cleared. */
+    def add(fiber: EffectFiber[F, ?]): F[Unit] =
       effect.delay {
-        signals.updateAndGet(list => list :+ OffloadHandle(fiber, completion))
+        fibers.updateAndGet(fiber :: _)
         ()
       }
 
-    /** Suspends until every recorded offloaded operation has signalled completion, then re-raises the first failure if
-      * any offload op failed.
-      */
+    /** Suspends until every tracked fiber has ended, including the ones a tracked fiber starts while it runs. */
     def waitForCompletion: F[Unit] =
-      Monad.sequence(signals.get().map(_.completion.get)).flatMap { outcomes =>
-        outcomes.collectFirst { case Left(error) => error } match
-          case Some(error) => effect.raiseError(error)
-          case None        => effect.pure(())
-      }
+      def awaitNewerThan(awaited: Int): F[Unit] =
+        effect.delay(fibers.get()).flatMap { all =>
+          val newer = all.take(all.size - awaited)
+          if newer.isEmpty then effect.pure(())
+          else Monad.sequenceDiscard(newer.map(_.join.void)) >> awaitNewerThan(all.size)
+        }
+      awaitNewerThan(0)
 
     /** Drops all bookkeeping; the scheduler clears after waiting. */
     def clear: F[Unit] =
       effect.delay {
-        signals.set(Nil)
+        fibers.set(Nil)
         ()
       }
 
-    /** Number of currently-tracked offloaded operations. */
+    /** Number of tracked fibers. */
     def size: F[Int] =
-      effect.pure(signals.get().size)
+      effect.delay(fibers.get().size)
 
-    /** Cancels every tracked offload operation.
-      */
+    /** Cancels every tracked fiber. */
     def cancelAll: F[Unit] =
-      for
-        _ <- Monad.sequenceDiscard(signals.get().map(_.fiber.cancel))
-        _ <- Monad.sequenceDiscard(signals.get().map(_.completion.complete(Right(())).void))
-      yield ()
+      effect.delay(fibers.get()).flatMap(all => Monad.sequenceDiscard(all.map(_.cancel)))
 
+  /** The background jobs of a process, each from its start until it ends. They do not hold the process lock; they are
+    * cancelled when the process stops.
+    */
   final class BackgroundTracker[F[_]](using effect: Effect[F]) {
     private val tasks = ConcurrentHashMap[String, EffectFiber[F, ?]]()
 
     def add(id: String, fiber: EffectFiber[F, ?]): F[Unit] =
-      effect.delay(println(s"add $id")) >>
-        effect.delay(tasks.put(id, fiber))
+      effect.delay(tasks.put(id, fiber))
 
     def remove(id: String): F[Unit] =
-      effect.delay(println(s"remove $id")) >>
-        effect.delay(tasks.remove(id))
+      effect.delay(tasks.remove(id))
 
     def cancelAll: F[Unit] =
-      Monad.sequenceDiscard(tasks.values().asScala.map(_.cancel))
+      effect.delay(tasks.values().asScala.toList).flatMap(all => Monad.sequenceDiscard(all.map(_.cancel)))
 
     def clear: F[Unit] =
       effect.delay(tasks.clear())
@@ -461,10 +450,11 @@ object Context:
     /** Whether this process opts into delivery and effect recovery. */
     val replayable: Boolean = process.isInstanceOf[Replayable]
 
-    /** Bookkeeping for offloaded operations spawned by this process. */
+    /** The forks and offloads of the current delivery. */
     def fibers: FiberTracker[F] =
       fiberTracker
 
+    /** The background jobs of this process. */
     def background: BackgroundTracker[F] =
       backgroundTracker
 
@@ -497,7 +487,7 @@ object Context:
     def stopped: F[Boolean] =
       effect.pure(stoppedRef.get())
 
-    /** True if the process has any in-flight offloaded operations. */
+    /** True if the current delivery has tracked forks or offloads, ended or not. */
     def hasFibers: F[Boolean] =
       fibers.size.map(_ > 0)
 

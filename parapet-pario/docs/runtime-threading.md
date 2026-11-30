@@ -85,6 +85,9 @@ So:
 
 - `fork(...)` uses the async pool
 
+DSL `background(...)` also calls `effect.start(...)`, so it uses the async pool too. Unlike `fork(...)`, it does not
+hold the process until it ends.
+
 ## `offload(...)`
 
 DSL `offload(...)` eventually calls:
