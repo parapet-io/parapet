@@ -39,6 +39,10 @@ abstract class RecoveryContractSpec[F[_]] extends AnyFlatSpec with IntegrationSp
     expectViolation(new Process[F, Go.type] with Replayable:
       def handle: Receive = { case Go => suspend(ct.delay(new Object)).map(_ => ()) })
 
+  it should "fail when it uses a Race whose value has no codec" in
+    expectViolation(new Process[F, Go.type] with Replayable:
+      def handle: Receive = { case Go => race(eval(new Object), eval(new Object)).map(_ => ()) })
+
   it should "fail registration when its input protocol has no codec" in {
     val process = new Process[F, Unencoded.type] with Replayable:
       def handle: Receive = { case Start => unit }

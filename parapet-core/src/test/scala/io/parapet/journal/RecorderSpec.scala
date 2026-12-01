@@ -255,14 +255,13 @@ class RecorderSpec extends AnyFunSuite:
 
       sink.appended shouldBe Vector(Vector(Entry(1L, "a")))
       an[IllegalStateException] should be thrownBy target.admit("b").unsafeRun()
-      an[IllegalStateException] should be thrownBy target.advanceId().unsafeRun()
       an[IllegalStateException] should be thrownBy target.flush().unsafeRun()
     finally
       sink.releaseAppend()
       stop((Vector(writer, firstClose) ++ secondClose.toVector)*)
   }
 
-  test("publication preserves admission order and sequence gaps across batches") {
+  test("publication preserves admission order across batches") {
     val sink   = new RecordingSink
     val target = recorder(batchSize = 2, sink = sink)
     val writer = startWriter(target)
@@ -270,15 +269,14 @@ class RecorderSpec extends AnyFunSuite:
     try
       target.admit("a").unsafeRun() shouldBe 1L
       target.admit("b").unsafeRun() shouldBe 2L
-      target.advanceId().unsafeRun() shouldBe 3L
-      target.admit("c").unsafeRun() shouldBe 4L
-      target.admit("d").unsafeRun() shouldBe 5L
+      target.admit("c").unsafeRun() shouldBe 3L
+      target.admit("d").unsafeRun() shouldBe 4L
       target.close().unsafeRun()
       awaitResult(writer, "writer").get
 
       sink.appended shouldBe Vector(
         Vector(Entry(1L, "a"), Entry(2L, "b")),
-        Vector(Entry(4L, "c"), Entry(5L, "d"))
+        Vector(Entry(3L, "c"), Entry(4L, "d"))
       )
     finally stop(writer)
   }
@@ -339,7 +337,6 @@ class RecorderSpec extends AnyFunSuite:
       (failureOf(awaitResult(flush, "flush")) eq boom) shouldBe true
 
       assertSameFailure(boom)(target.admit("d").unsafeRun())
-      assertSameFailure(boom)(target.advanceId().unsafeRun())
       assertSameFailure(boom)(target.flush().unsafeRun())
       assertSameFailure(boom)(target.close().unsafeRun())
       sink.appended shouldBe empty
@@ -358,9 +355,16 @@ class RecorderSpec extends AnyFunSuite:
     awaitResult(writer, "writer").get
     val error = intercept[InterruptedException](target.admit("a").unsafeRun())
 
-    assertSameFailure(error)(target.advanceId().unsafeRun())
     assertSameFailure(error)(target.flush().unsafeRun())
     assertSameFailure(error)(target.close().unsafeRun())
+  }
+
+  test("close fails on a recorder that was never started, which has no writer to drain it") {
+    val target = recorder(batchSize = 4, sink = new RecordingSink)
+
+    target.admit("a").unsafeRun() shouldBe 1L
+    val error = the[IllegalStateException] thrownBy target.close().unsafeRun()
+    error.getMessage should include("not started")
   }
 
   test("a second start is rejected without disturbing the running writer") {
@@ -387,7 +391,6 @@ class RecorderSpec extends AnyFunSuite:
     try
       target.admit("last").unsafeRun() shouldBe Long.MaxValue
       an[IllegalStateException] should be thrownBy target.admit("overflow").unsafeRun()
-      an[IllegalStateException] should be thrownBy target.advanceId().unsafeRun()
 
       target.close().unsafeRun()
       awaitResult(writer, "writer").get

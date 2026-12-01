@@ -375,7 +375,6 @@ class DeliveryJournalIntgSpec extends AnyFunSuite:
       store.truncateCount shouldBe 0
 
       assertSameFailure(boom)(active.journal.admit(draft(2L)).run())
-      assertSameFailure(boom)(active.journal.advanceSequence().run())
       assertSameFailure(boom)(active.journal.flush().run())
       assertSameFailure(boom)(active.journal.close().run())
       // A journal whose recorder failed leaves the store open, so the stop is not recorded as clean.
@@ -421,20 +420,6 @@ class DeliveryJournalIntgSpec extends AnyFunSuite:
       stop(active)
   }
 
-  test("sequence-only admissions create gaps without changing publication order") {
-    val store  = new ControlledStore(gateFirst = false)
-    val active = fresh(store, JournalConfig(batchSize = 2))
-
-    try
-      active.journal.admit(draft(1L)).run() shouldBe 1L
-      active.journal.advanceSequence().run() shouldBe 2L
-      active.journal.admit(draft(2L)).run() shouldBe 3L
-      close(active)
-
-      store.appendAttempts.map(_.map(_.seq)) shouldBe Vector(Vector(1L, 3L))
-    finally stop(active)
-  }
-
   test("sequence exhaustion rejects overflow without losing the final valid position") {
     val store = new ControlledStore(gateFirst = false)
     // Without an interval, the final position stays buffered until flush.
@@ -443,7 +428,6 @@ class DeliveryJournalIntgSpec extends AnyFunSuite:
     try
       active.journal.admit(draft(1L)).run() shouldBe Long.MaxValue
       an[IllegalStateException] should be thrownBy active.journal.admit(draft(2L)).run()
-      an[IllegalStateException] should be thrownBy active.journal.advanceSequence().run()
       store.appendAttempts shouldBe empty
 
       active.journal.flush().run()

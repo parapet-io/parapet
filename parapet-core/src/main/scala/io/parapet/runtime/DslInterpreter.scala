@@ -206,21 +206,24 @@ object DslInterpreter:
             case Race(first, second, codec) =>
               recording match
                 case Recording.Branch(prefix) =>
-                  record(
-                    process = processState.process.ref,
-                    keyThunk = () => prefix.append(PathSegment(counter.incrementAndGet(), PathSegment.Kind.Race)),
-                    thunk = { key =>
-                      val first0 =
-                        first
-                          .asInstanceOf[DslF[F, Any]]
-                          .foldMap(branch(nextKey(key, counter, PathSegment.Kind.RaceLeft)))
-                      val second0 = second
-                        .asInstanceOf[DslF[F, Any]]
-                        .foldMap(branch(nextKey(key, counter, PathSegment.Kind.RaceRight)))
-                      effect.race(first0, second0).asInstanceOf[F[A]]
-                    },
-                    codec = codec.get.asInstanceOf[Codec[A]]
-                  )
+                  codec match
+                    case None        => refuse("race has no codec for its value, so its outcome cannot be recorded")
+                    case Some(codec) =>
+                      record(
+                        process = processState.process.ref,
+                        keyThunk = () => prefix.append(PathSegment(counter.incrementAndGet(), PathSegment.Kind.Race)),
+                        thunk = { key =>
+                          val first0 =
+                            first
+                              .asInstanceOf[DslF[F, Any]]
+                              .foldMap(branch(nextKey(key, counter, PathSegment.Kind.RaceLeft)))
+                          val second0 = second
+                            .asInstanceOf[DslF[F, Any]]
+                            .foldMap(branch(nextKey(key, counter, PathSegment.Kind.RaceRight)))
+                          effect.race(first0, second0).asInstanceOf[F[A]]
+                        },
+                        codec = codec.asInstanceOf[Codec[A]]
+                      )
 
                 case Recording.Off =>
                   val first0  = first.asInstanceOf[DslF[F, Any]].foldMap(same(scope))

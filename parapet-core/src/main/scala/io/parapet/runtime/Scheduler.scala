@@ -467,10 +467,10 @@ object Scheduler:
 
         logger.debug(s"worker[$name]::run(${processState.process}) slice=$mailboxSlice") >> step(mailboxSlice)
 
-      /** Runs at the consume point, before the handler. For a journalled delivery it admits the record write-ahead (the
-        * recorder assigns the delivery `seq`); a snapshot-tracked but unjournalled delivery instead draws a position.
-        * The resulting `seq` stamps the snapshot cadence tracker. Returns how the handler treats recorded operations:
-        * those of a journalled delivery are recorded under its `seq`.
+      /** Runs at the consume point, before the handler. A journaled delivery is admitted write-ahead, and the recorder
+        * assigns its `seq`: the handler's operations are recorded under it, and it moves the process's snapshot
+        * boundary. Any other delivery has no `seq` and runs with recording off; it only counts toward the snapshot
+        * cadence. Returns how the handler treats recorded operations.
         */
       private def onConsume(processState: ProcessState[F], envelope: Envelope): F[Recording] =
         val event            = envelope.event

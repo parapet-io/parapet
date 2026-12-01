@@ -73,7 +73,7 @@ final class Recovery[F[_]](context: Context[F], interpreter: Interpreter[F])(usi
           case Some(restored) =>
             effect
               .delay {
-                // in case if journal is not enabled, we need to update seq from snap
+                // New deliveries are numbered after the entries the snapshot covers.
                 context.continueSeqAfter(restored.metadata.seq)
                 context.getProcessState(ref).foreach { s =>
                   updateProcessSeq(ref, restored.metadata.seq)

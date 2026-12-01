@@ -17,7 +17,6 @@ import java.util.concurrent.atomic.{AtomicBoolean, AtomicReference}
 import scala.collection.mutable.ListBuffer
 import scala.jdk.CollectionConverters.*
 import scala.util.{Failure, Success}
-import io.parapet.journal.effect.EffectKey
 
 import java.util.concurrent.ConcurrentHashMap
 
@@ -98,9 +97,6 @@ class Context[F[_]](
 
   /** The largest encoded effect record the effect journal accepts. */
   private[parapet] def maxEffectEntryBytes: Int = config.journal.maxEntryBytes
-
-  private[parapet] def recording(deliverySeq: Long, state: ProcessState[F]): Recording =
-    if journalEnabled && state.replayable then Recording.Branch(EffectKey(deliverySeq, List.empty)) else Recording.Off
 
   /** Encode lazily before the recorder can assign a delivery sequence. */
   private[parapet] def encodeEvent[A <: Event](event: A, codec: Codec[A]): F[Array[Byte]] =
@@ -525,6 +521,7 @@ object Context:
     private var lastSeq             = 0L
     private var lastSnapshotNanos   = Long.MinValue
 
+    /** Sets the snapshot boundary of a restored state, before any delivery is consumed. */
     def initLastSeq(seq: Long): Unit = {
       require(seq >= 0, "seq >= 0 ")
       if (lastSeq == 0) lastSeq = seq
@@ -539,7 +536,9 @@ object Context:
       lastSeq = seq
       if lastSnapshotNanos == Long.MinValue then lastSnapshotNanos = clock.nanoTime
 
-    /* only increments events counter */
+    /** Records that a delivery with no `seq`, one that is not journaled, was consumed. It counts toward the cadence, and
+      * the snapshot boundary stays where it is.
+      */
     def onDelivered(): Unit = onDelivered(lastSeq)
 
     /** Resets the cadence stats after a snapshot was taken. */
@@ -558,7 +557,9 @@ object Context:
       eventsSinceSnapshot >= maxEvents ||
         (maxIntervalMillis > 0 && dirty && clock.nanoTime - lastSnapshotNanos >= maxIntervalMillis * NanosPerMilli)
 
-    /** Position of the most recent consumed delivery - the seq a snapshot taken now corresponds to. */
+    /** The snapshot boundary: the `seq` of the last journaled delivery the state includes, which a snapshot taken now
+      * is stamped with. 0 when the state includes none.
+      */
     def lastDeliveredSeq: Long =
       lastSeq
 

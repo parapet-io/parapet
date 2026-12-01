@@ -1,19 +1,17 @@
 package io.parapet.journal
 
 import io.parapet.effect.Monad.*
-import io.parapet.effect.{Deferred, Effect, EffectFiber}
+import io.parapet.effect.{Deferred, Effect}
+import io.parapet.journal.Recorder.*
 
 import java.util.concurrent.{LinkedBlockingQueue, TimeUnit}
 import scala.annotation.tailrec
 import scala.concurrent.duration.{Duration, FiniteDuration}
-import Recorder.*
 
-import java.util.concurrent.atomic.AtomicBoolean
-
-/** Assigns monotonically increasing identifiers and publishes admitted values through a dedicated writer.
+/** Assigns monotonically increasing identifiers and publishes admitted values through a writer of its own.
   *
-  * [[runWriter]] must be supervised alongside every operation on this recorder. A sink failure fails the writer, every
-  * operation waiting for durability, and all subsequent recorder operations.
+  * [[start]] starts the writer and [[close]] stops it, each once. A sink failure fails the writer, every operation
+  * waiting for durability, and all subsequent recorder operations.
   */
 final class Recorder[F[_], A] private (
     sink: Sink[F, A],
@@ -40,8 +38,8 @@ final class Recorder[F[_], A] private (
     case object Closed                         extends Phase
     final case class Failed(error: Throwable)  extends Phase
 
-  private val started     = new AtomicBoolean()
   private val closedError = new IllegalStateException("recorder is closed")
+  private val notStarted  = new IllegalStateException("recorder is not started")
   private val idExhausted = new IllegalStateException("recorder identifier exhausted at Long.MaxValue")
 
   private val lock  = new Object
@@ -52,13 +50,19 @@ final class Recorder[F[_], A] private (
   private var active          = newBatch(new Array[Entry[A]](config.batchSize))
   private var tail: Batch     = null
   private var inFlight: Batch = null
-  private var writerClaimed   = false
-  private var writer          = Option.empty[EffectFiber[F, Unit]]
+  private var started         = false
 
-  def start: F[Unit] = effect.delay(started.compareAndSet(false, true)).flatMap { ok =>
-    if (ok) startWriter
-    else effect.raiseError(new IllegalStateException("recorder is already started"))
-  }
+  /** Starts the writer, which publishes requested batches until [[close]]. A recorder is started once.
+    *
+    * A writer that fails, fails the recorder: every operation waiting for durability, and every later one, fails with
+    * its error.
+    */
+  def start: F[Unit] =
+    // Marking and starting are one step, so a recorder marked started always has a writer.
+    effect.uncancellable(_ =>
+      effect.delay(markStarted()) >>
+        effect.start(writerLoop().handleErrorWith(error => effect.delay(fail(error)).void)).void
+    )
 
   /** Assigns the next identifier and admits `data`. Identifier assignment and insertion are one atomic operation.
     *
@@ -93,24 +97,6 @@ final class Recorder[F[_], A] private (
       }
     }
 
-  /** Assigns and returns the next identifier without admitting a value.
-    *
-    * The assigned identifier remains consumed, so a subsequent admission receives a greater identifier.
-    */
-  def advanceId(): F[Long] =
-    effect.suspend {
-      lock.synchronized {
-        phase match
-          case Phase.Failed(error)             => effect.raiseError(error)
-          case Phase.Closing(_) | Phase.Closed => effect.raiseError(closedError)
-          case Phase.Open                      =>
-            if id == Long.MaxValue then effect.raiseError(idExhausted)
-            else
-              id += 1
-              effect.pure(id)
-      }
-    }
-
   /** Waits until every value admitted before this call is durable.
     *
     * Fails with the recorder's terminal error when publication has failed, and rejects calls after a successful close.
@@ -128,42 +114,28 @@ final class Recorder[F[_], A] private (
       }
     }
 
-  /** Rejects new admissions, drains every admitted value, and stops [[runWriter]].
+  /** Rejects new admissions, drains every admitted value, and stops the writer.
     *
-    * Concurrent calls share the same completion, and calls after a successful close are no-ops.
+    * Concurrent calls share the same completion, and calls after a successful close are no-ops. Fails on a recorder
+    * that was never started, which has no writer to drain it.
     */
   def close(): F[Unit] =
     effect.suspend {
-      require(started.get())
       lock.synchronized {
-        phase match
-          case Phase.Failed(error) => effect.raiseError(error)
-          case Phase.Closing(done) => await(done)
-          case Phase.Closed        => effect.pure(())
-          case Phase.Open          =>
-            val done = Deferred.unsafe[F, Either[Throwable, Unit]]()
-            phase = Phase.Closing(done)
-            if active.size > 0 then requestWriteLocked(active)
-            queue.add(Stop)
-            await(done)
+        if !started then effect.raiseError(notStarted)
+        else
+          phase match
+            case Phase.Failed(error) => effect.raiseError(error)
+            case Phase.Closing(done) => await(done)
+            case Phase.Closed        => effect.pure(())
+            case Phase.Open          =>
+              val done = Deferred.unsafe[F, Either[Throwable, Unit]]()
+              phase = Phase.Closing(done)
+              if active.size > 0 then requestWriteLocked(active)
+              queue.add(Stop)
+              await(done)
       }
     }
-
-  /** Publishes requested batches until [[close]] is called.
-    *
-    * Exactly one invocation is allowed.
-    */
-  private def startWriter: F[Unit] =
-    effect.delay(claimWriter()) >>
-      effect
-        .start(writerLoop().handleErrorWith { error =>
-          effect.delay(fail(error)).flatMap(effectiveError => effect.raiseError(effectiveError))
-        })
-        .flatMap(fiber =>
-          effect.delay {
-            writer = Some(fiber)
-          }
-        )
 
   /** Ensures that subsequently assigned identifiers are greater than `after`.
     *
@@ -216,8 +188,8 @@ final class Recorder[F[_], A] private (
 
   /** Processes publication requests in FIFO order until a close request is reached.
     *
-    * A batch completion is signalled only after [[Sink.append]] succeeds. Any failure escapes to [[runWriter]], which
-    * transitions the recorder to its terminal failed state.
+    * A batch completion is signalled only after [[Sink.append]] succeeds. Any failure escapes to the handler in
+    * [[start]], which transitions the recorder to its terminal failed state.
     */
   private def writerLoop(): F[Unit] =
     effect.blocking(takeWork()).flatMap {
@@ -271,18 +243,18 @@ final class Recorder[F[_], A] private (
           throw new IllegalStateException("writer received stop while recorder was open")
     }
 
-  /** Reserves the writer role for the current [[runWriter]] invocation.
+  /** Marks the recorder started.
     *
     * @throws IllegalStateException
-    *   if a writer has already been claimed or the recorder is closed.
+    *   if it was started already or is closed.
     */
-  private def claimWriter(): Unit =
+  private def markStarted(): Unit =
     lock.synchronized {
-      if writerClaimed then throw new IllegalStateException("recorder writer is already running or has terminated")
+      if started then throw new IllegalStateException("recorder is already started")
       phase match
         case Phase.Failed(error) => throw error
         case Phase.Closed        => throw closedError
-        case _                   => writerClaimed = true
+        case _                   => started = true
     }
 
   /** Fails the recorder and returns the first error that made it terminal. */

@@ -166,11 +166,13 @@ trait ParApp[F[_]] extends FlowSyntax[F]:
       scheduler <- Scheduler(config.schedulerConfig, context, interp)
       application =
         for
+          // The journals start first: the guarantee below closes them however the application ends, and only a
+          // started journal can close.
+          _                 <- context.deliveryJournal.map(_.start).getOrElse(effect.pure(()))
+          _                 <- context.effectJournal.map(_.start).getOrElse(effect.pure(()))
           _                 <- context.bind(scheduler)
           deadLetterProcess <- deadLetter
           _                 <- context.boot(ps.toList :+ deadLetterProcess, interp)
-          _                 <- context.deliveryJournal.map(_.start).getOrElse(effectInstance.pure(()))
-          _                 <- context.effectJournal.map(_.start).getOrElse(effectInstance.pure(()))
           _                 <- scheduler.start
         yield ()
       _ <- effect.guarantee(application)(context.stopJournal)

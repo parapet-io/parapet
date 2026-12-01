@@ -33,7 +33,7 @@ final class EffectJournal[F[_]](store: EffectStore[F], config: JournalConfig)(us
   private[parapet] def admit(process: ProcessRef.Unknown, entry: EffectEntry): F[Unit] =
     recorder.admit((process, entry)).void
 
-  /** Writes admitted records until [[close]] is called. The runtime supervises this effect. */
+  /** Starts the recorder, which writes admitted records until [[close]]. A journal is started once. */
   private[parapet] def start: F[Unit] = recorder.start
 
   /** Writes all records admitted before this call returns. */

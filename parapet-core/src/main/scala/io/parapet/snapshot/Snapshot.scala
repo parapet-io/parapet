@@ -17,7 +17,8 @@ object Snapshot {
     * @param parentId
     *   the process's previous snapshot. `0` for a process's first snapshot.
     * @param seq
-    *   position of the last delivery folded into this state: the snapshot is exact as of delivery `seq`.
+    *   the `seq` of the last journaled delivery folded into this state, so recovery replays only the entries after it;
+    *   `0` when the state includes none. Deliveries that are not journaled have no `seq`.
     * @param createdAt
     *   creation time
     * @param schemaVersion
