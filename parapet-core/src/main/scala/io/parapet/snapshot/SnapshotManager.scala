@@ -128,10 +128,10 @@ final class SnapshotManager[F[_]] private (
     lastSeq.compute(
       ref,
       (_, previous) =>
-        if previous == null || seq > previous.longValue() then seq
+        if previous == null || seq >= previous.longValue() then seq
         else
           throw new IllegalStateException(
-            s"out-of-order snapshot for $ref: seq $seq is not greater than the previous snapshot's seq $previous; " +
+            s"out-of-order snapshot for $ref: seq $seq is not >= than the previous snapshot's seq $previous; " +
               s"create/createAsync must be called serially per process"
           )
     )

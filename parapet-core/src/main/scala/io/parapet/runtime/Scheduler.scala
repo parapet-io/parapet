@@ -12,6 +12,7 @@ import io.parapet.journal.JournalDraft
 import io.parapet.journal.effect.EffectKey
 import io.parapet.runtime.Context.ProcessState
 import io.parapet.runtime.DslInterpreter.Interpreter
+import io.parapet.runtime.Recording.Off
 import io.parapet.runtime.Scheduler.*
 import io.parapet.snapshot.Snapshotable
 import io.parapet.{Codec, Event, Process, ProcessRef}
@@ -222,7 +223,7 @@ object Scheduler:
           scope = Scope.empty,
           logger = logger,
           onError = (processRef, error) => logger.error(s"An error occurred while stopping process $processRef", error)
-        ) >> context.stopSnapshotting >> context.stopJournal >>
+        ) >> context.stopSnapshotting >>
           logger.info("scheduler has been shut down")
       }
 
@@ -477,24 +478,22 @@ object Scheduler:
         val journalCandidate =
           context.journalEnabled && processState.replayable && journaled(event) &&
             processState.process.canHandle(event)
-        val onDelivered = (seq: Long) =>
-          if snapEnabled then effect.delay(processState.checkpoints.onDelivered(seq)) else effect.pure(())
 
         if journalCandidate then
-          processState.process.eventCodec match
-            case Some(codec) =>
-              journalAdmit(envelope, codec).flatMap { seq =>
-                onDelivered(seq) >> effect.pure(Recording.Branch(EffectKey(seq, Nil)))
-              }
-            case None =>
-              effect.raiseError(
-                new IllegalStateException(
-                  s"replayable process ${processState.process.ref} does not provide an event codec"
-                )
+          processState.process.eventCodec.fold(
+            effect.raiseError(
+              new IllegalStateException(
+                s"replayable process ${processState.process.ref} does not provide an event codec"
               )
-        context
-          .nextSeq()
-          .flatMap(seq => onDelivered(seq) >> effect.pure(context.recording(seq, processState)))
+            )
+          )(codec =>
+            journalAdmit(envelope, codec).flatMap { seq =>
+              effect.delay(if (snapEnabled) processState.checkpoints.onDelivered(seq)) >>
+                effect.pure(Recording.Branch(EffectKey(seq, Nil)))
+            }
+          )
+        else if (snapEnabled) effect.delay(processState.checkpoints.onDelivered()) >> effect.pure(Off)
+        else effect.pure(Off)
 
       private def journalAdmit[A <: Event](envelope: Envelope, codec: Codec[A]): F[Long] =
         // onConsume checked that the receiver handles this non-system event. The cast reconnects that fact after the

@@ -48,7 +48,7 @@ class SnapshotIntegrationSpec extends AnyFunSuite with BasicParIOSpec:
     latest.metadata.processRef shouldBe counterRef
   }
 
-  test("a restarted app restores the process, delivers Restored then Start, and continues the seq") {
+  test("a restarted app restores the process, delivers Restored then Start, and continues the snapshot ids") {
     val dir        = Files.createTempDirectory("snapshot-restart")
     val counterRef = ProcessRef[Event]("snap-restart-counter")
     val config     = ParConfig.default.copy(
@@ -60,7 +60,7 @@ class SnapshotIntegrationSpec extends AnyFunSuite with BasicParIOSpec:
     val store1  = new EventStore[ParIO, Event]
     val driver1 = onStart(((1 to 5).map(i => Add(i) ~> counterRef) :+ (Probe ~> counterRef)).reduce(_ ++ _))
     unsafeRun(store1.await(6, createApp(ct.pure(Seq(new Counter(counterRef, store1), driver1)), config0 = config).run))
-    val run1Seq = storage.latest(counterRef).unsafeRunSync().getOrElse(fail("no snapshot")).metadata.seq
+    val run1Id = storage.latest(counterRef).unsafeRunSync().getOrElse(fail("no snapshot")).metadata.id
 
     // --- run 2: restart over the same data dir ---
     val store2   = new EventStore[ParIO, Event]
@@ -71,8 +71,9 @@ class SnapshotIntegrationSpec extends AnyFunSuite with BasicParIOSpec:
     counter2.count shouldBe 15L // state came back from disk
     store2.get(counterRef) shouldBe Seq(RestoredWith(15L), StartedWith(15L), Acked(15L))
 
-    val run2Seq = storage.latest(counterRef).unsafeRunSync().getOrElse(fail("no snapshot")).metadata.seq
-    run2Seq should be > run1Seq // seq continued past the previous run
+    // Without a journal a snapshot covers no journal entries, so its seq stays 0; the ids order the snapshots.
+    val run2Id = storage.latest(counterRef).unsafeRunSync().getOrElse(fail("no snapshot")).metadata.id
+    run2Id should be > run1Id // ids continued past the previous run
   }
 
 object SnapshotIntegrationSpec:

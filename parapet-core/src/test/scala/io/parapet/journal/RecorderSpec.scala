@@ -75,8 +75,13 @@ class RecorderSpec extends AnyFunSuite:
     thread.start()
     Running(thread, result)
 
+  /** Starts `recorder` on a thread of its own. TestIO runs a started fiber on the calling thread, so the writer runs on
+    * that thread until it stops. Returns once the writer waits for work: close requires a started recorder.
+    */
   private def startWriter(recorder: Recorder[TestIO, String]): Running[Unit] =
-    startThread("recorder-writer")(recorder.runWriter.unsafeRun())
+    val writer = startThread("recorder-writer")(recorder.start.unsafeRun())
+    awaitWaiting(writer, "writer")
+    writer
 
   private def awaitResult[A](running: Running[A], clue: String): Try[A] =
     running.thread.join(timeoutMillis)
@@ -332,7 +337,6 @@ class RecorderSpec extends AnyFunSuite:
       (failureOf(awaitResult(firstDurable, "first durable admission")) eq boom) shouldBe true
       (failureOf(awaitResult(second, "second durable admission")) eq boom) shouldBe true
       (failureOf(awaitResult(flush, "flush")) eq boom) shouldBe true
-      (failureOf(awaitResult(writer, "writer")) eq boom) shouldBe true
 
       assertSameFailure(boom)(target.admit("d").unsafeRun())
       assertSameFailure(boom)(target.advanceId().unsafeRun())
@@ -349,26 +353,24 @@ class RecorderSpec extends AnyFunSuite:
     val target = recorder(batchSize = 4, sink = sink)
     val writer = startWriter(target)
 
-    awaitWaiting(writer, "writer")
     writer.thread.interrupt()
-    val error = failureOf(awaitResult(writer, "writer"))
-    error shouldBe a[InterruptedException]
+    // start returns once the writer stops: the writer's failure is the recorder's.
+    awaitResult(writer, "writer").get
+    val error = intercept[InterruptedException](target.admit("a").unsafeRun())
 
-    assertSameFailure(error)(target.admit("a").unsafeRun())
     assertSameFailure(error)(target.advanceId().unsafeRun())
     assertSameFailure(error)(target.flush().unsafeRun())
     assertSameFailure(error)(target.close().unsafeRun())
   }
 
-  test("a second writer is rejected without disturbing the active writer") {
+  test("a second start is rejected without disturbing the running writer") {
     val sink   = new RecordingSink
     val target = recorder(batchSize = 4, sink = sink)
     val writer = startWriter(target)
 
     try
-      awaitWaiting(writer, "writer")
-      val error = the[IllegalStateException] thrownBy target.runWriter.unsafeRun()
-      error.getMessage should include("already running or has terminated")
+      val error = the[IllegalStateException] thrownBy target.start.unsafeRun()
+      error.getMessage should include("already started")
 
       target.admit("a").unsafeRun() shouldBe 1L
       target.close().unsafeRun()

@@ -7,7 +7,7 @@ import io.parapet.effect.Outcome
 import io.parapet.journal.effect.EffectKey
 import io.parapet.journal.{JournalEntry, RegisteredEventCodec}
 import io.parapet.runtime.DslInterpreter.Interpreter
-import io.parapet.runtime.{Context, Envelope, Scope}
+import io.parapet.runtime.Scope
 import io.parapet.snapshot.{Snapshot, Snapshotable}
 import io.parapet.{Event, Process, ProcessRef}
 import org.slf4j.LoggerFactory
@@ -75,7 +75,10 @@ final class Recovery[F[_]](context: Context[F], interpreter: Interpreter[F])(usi
               .delay {
                 // in case if journal is not enabled, we need to update seq from snap
                 context.continueSeqAfter(restored.metadata.seq)
-                context.getProcessState(ref).foreach(s => updateProcessSeq(ref, restored.metadata.seq))
+                context.getProcessState(ref).foreach { s =>
+                  updateProcessSeq(ref, restored.metadata.seq)
+                  s.checkpoints.initLastSeq(restored.metadata.seq)
+                }
               }
               .map(_ => true)
           case None => effect.pure(false)
@@ -172,7 +175,7 @@ final class Recovery[F[_]](context: Context[F], interpreter: Interpreter[F])(usi
                   val recording = Recording.Branch(EffectKey(entry.seq, Nil))
                   runHandler(
                     state.process(event).foldMap(interpreter.interpret(entry.sender, state, scope, recording)).void
-                  )
+                  ) >> effect.delay(state.checkpoints.onDelivered(entry.seq))
 
   private def runHandler(program: => F[Unit]): F[Unit] =
     Effect.observeOutcome(effect.suspend(program)).flatMap {

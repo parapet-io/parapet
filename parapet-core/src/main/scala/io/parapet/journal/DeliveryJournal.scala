@@ -40,7 +40,7 @@ final class DeliveryJournal[F[_]] private (
   private[parapet] def admit(draft: JournalDraft): F[Long] = recorder.admit(draft)
 
   /** Publishes admitted deliveries until [[close]] is called. The runtime supervises this effect. */
-  private[parapet] def runWriter: F[Unit] = recorder.runWriter
+  private[parapet] def start: F[Unit] = recorder.start
 
   /** Assigns and returns the next delivery sequence without admitting a delivery. */
   def advanceSequence(): F[Long] = recorder.advanceId()

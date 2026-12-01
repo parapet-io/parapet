@@ -1,13 +1,14 @@
 package io.parapet.journal
 
 import io.parapet.effect.Monad.*
-import io.parapet.effect.{Deferred, Effect}
+import io.parapet.effect.{Deferred, Effect, EffectFiber}
 
 import java.util.concurrent.{LinkedBlockingQueue, TimeUnit}
 import scala.annotation.tailrec
 import scala.concurrent.duration.{Duration, FiniteDuration}
-
 import Recorder.*
+
+import java.util.concurrent.atomic.AtomicBoolean
 
 /** Assigns monotonically increasing identifiers and publishes admitted values through a dedicated writer.
   *
@@ -39,6 +40,7 @@ final class Recorder[F[_], A] private (
     case object Closed                         extends Phase
     final case class Failed(error: Throwable)  extends Phase
 
+  private val started     = new AtomicBoolean()
   private val closedError = new IllegalStateException("recorder is closed")
   private val idExhausted = new IllegalStateException("recorder identifier exhausted at Long.MaxValue")
 
@@ -51,6 +53,12 @@ final class Recorder[F[_], A] private (
   private var tail: Batch     = null
   private var inFlight: Batch = null
   private var writerClaimed   = false
+  private var writer          = Option.empty[EffectFiber[F, Unit]]
+
+  def start: F[Unit] = effect.delay(started.compareAndSet(false, true)).flatMap { ok =>
+    if (ok) startWriter
+    else effect.raiseError(new IllegalStateException("recorder is already started"))
+  }
 
   /** Assigns the next identifier and admits `data`. Identifier assignment and insertion are one atomic operation.
     *
@@ -126,6 +134,7 @@ final class Recorder[F[_], A] private (
     */
   def close(): F[Unit] =
     effect.suspend {
+      require(started.get())
       lock.synchronized {
         phase match
           case Phase.Failed(error) => effect.raiseError(error)
@@ -142,17 +151,19 @@ final class Recorder[F[_], A] private (
 
   /** Publishes requested batches until [[close]] is called.
     *
-    * Exactly one invocation is allowed. The caller owns and supervises this long-running effect.
+    * Exactly one invocation is allowed.
     */
-  def runWriter: F[Unit] =
-    effect.suspend {
-      claimWriter()
-      effect.guarantee(
-        writerLoop().handleErrorWith { error =>
+  private def startWriter: F[Unit] =
+    effect.delay(claimWriter()) >>
+      effect
+        .start(writerLoop().handleErrorWith { error =>
           effect.delay(fail(error)).flatMap(effectiveError => effect.raiseError(effectiveError))
-        }
-      )(effect.delay(settleWriterExit()))
-    }
+        })
+        .flatMap(fiber =>
+          effect.delay {
+            writer = Some(fiber)
+          }
+        )
 
   /** Ensures that subsequently assigned identifiers are greater than `after`.
     *
@@ -272,16 +283,6 @@ final class Recorder[F[_], A] private (
         case Phase.Failed(error) => throw error
         case Phase.Closed        => throw closedError
         case _                   => writerClaimed = true
-    }
-
-  /** Converts writer termination before an orderly close into a terminal recorder failure. */
-  private def settleWriterExit(): Unit =
-    lock.synchronized {
-      phase match
-        case Phase.Closed | Phase.Failed(_) => ()
-        case _                              =>
-          failLocked(new IllegalStateException("recorder writer stopped before close"))
-          ()
     }
 
   /** Fails the recorder and returns the first error that made it terminal. */

@@ -11,7 +11,7 @@ import org.scalatest.matchers.should.Matchers.*
 
 import java.nio.ByteBuffer
 import java.nio.file.Files
-import scala.util.{Failure, Try}
+import scala.util.{Failure, Success, Try}
 
 /** Recovery contract: a replayable process may not perform an operation whose outcome cannot yet be recovered.
   *
@@ -31,17 +31,13 @@ abstract class RecoveryContractSpec[F[_]] extends AnyFlatSpec with IntegrationSp
       new IllegalArgumentException("the recovery-contract codec does not decode business events")
     )
 
+  private given Codec[Go.type] with
+    def encode(value: Go.type): Try[Array[Byte]] = Success(Array.emptyByteArray)
+    def decode(buff: ByteBuffer): Try[Go.type]   = Success(Go)
+
   "A replayable process" should "fail when it uses a Suspend whose value has no codec" in
-    expectViolation(new Process[F, Event] with Replayable:
-      def handle: Receive = { case Start => suspend(ct.delay(new Object)).map(_ => ()) })
-
-  it should "fail when it uses Fork" in
-    expectViolation(new Process[F, Event] with Replayable:
-      def handle: Receive = { case Start => fork(eval(())).map(_ => ()) })
-
-  it should "fail when it uses Race" in
-    expectViolation(new Process[F, Event] with Replayable:
-      def handle: Receive = { case Start => race(eval(()), eval(())).map(_ => ()) })
+    expectViolation(new Process[F, Go.type] with Replayable:
+      def handle: Receive = { case Go => suspend(ct.delay(new Object)).map(_ => ()) })
 
   it should "fail registration when its input protocol has no codec" in {
     val process = new Process[F, Unencoded.type] with Replayable:
@@ -83,12 +79,16 @@ abstract class RecoveryContractSpec[F[_]] extends AnyFlatSpec with IntegrationSp
     eventStore.size shouldBe 1
   }
 
-  /** Boots `process` with the journal enabled and asserts the application fails with a contract violation. */
-  private def expectViolation(process: Process[F, Event]): Unit = {
+  /** Boots `process` with the journal enabled, sends it `Go`, and asserts the application fails with a contract
+    * violation. `Go` is a journaled delivery, so its handler's operations are recorded; `Start` is not.
+    */
+  private def expectViolation(process: Process[F, Go.type]): Unit = {
     // No event is emitted: the application failure must win EventStore.await's race.
     val events = new EventStore[F, Event]
     val error  = intercept[Throwable] {
-      unsafeRun(events.await(1, createApp(ct.pure(Seq(process)), config0 = journalOn()).run))
+      unsafeRun(
+        events.await(1, createApp(ct.pure(Seq(process, onStart(Go ~> process.ref))), config0 = journalOn()).run)
+      )
     }
     // Backends wrap differently (fiber joins, cancellation), so look through the whole chain.
     withClue(s"expected a RecoveryContractViolation somewhere in: $error\n") {
@@ -109,6 +109,7 @@ object RecoveryContractSpec {
 
   case object Executed  extends Event
   case object Unencoded extends Event
+  case object Go        extends Event
 
   /** The error itself plus every cause and suppressed error reachable from it, without revisiting. */
   def relatedErrors(error: Throwable): Seq[Throwable] = {

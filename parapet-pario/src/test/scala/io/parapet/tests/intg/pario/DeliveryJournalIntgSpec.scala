@@ -84,10 +84,8 @@ class DeliveryJournalIntgSpec extends AnyFunSuite:
 
   final private case class Running[A](thread: Thread, result: AtomicReference[Try[A]])
 
-  final private case class ActiveJournal(
-      journal: DeliveryJournal[ParIO],
-      writer: Running[Unit]
-  )
+  /** A started journal. Its writer is its own and ends when the journal closes. */
+  final private case class ActiveJournal(journal: DeliveryJournal[ParIO])
 
   private def startThread[A](name: String)(body: => A): Running[A] =
     val result = new AtomicReference[Try[A]]()
@@ -96,7 +94,8 @@ class DeliveryJournalIntgSpec extends AnyFunSuite:
     Running(thread, result)
 
   private def startJournal(journal: DeliveryJournal[ParIO]): ActiveJournal =
-    ActiveJournal(journal, startThread("delivery-journal-writer")(journal.runWriter.run()))
+    journal.start.run()
+    ActiveJournal(journal)
 
   /** Opens `store`, as the runtime does, and starts a journal on it. */
   private def fresh(
@@ -143,12 +142,13 @@ class DeliveryJournalIntgSpec extends AnyFunSuite:
     threads.filter(_.isAlive).foreach(_.interrupt())
     threads.foreach(_.join(1000L))
 
+  /** Ends the writer of a journal the test did not close. A failed journal's close raises, and its writer has ended. */
   private def stop(active: ActiveJournal): Unit =
-    stopThreads(Vector(active.writer.thread))
+    Try(active.journal.close().run())
+    ()
 
   private def close(active: ActiveJournal): Unit =
     active.journal.close().run()
-    awaitOne(active.writer, "delivery journal writer").get
 
   private def failureOf[A](result: Try[A]): Throwable = result match
     case Failure(error) => error
@@ -372,7 +372,6 @@ class DeliveryJournalIntgSpec extends AnyFunSuite:
 
       store.release()
       (failureOf(awaitOne(running, "truncate after failed flush")) eq boom) shouldBe true
-      (failureOf(awaitOne(active.writer, "delivery journal writer")) eq boom) shouldBe true
       store.truncateCount shouldBe 0
 
       assertSameFailure(boom)(active.journal.admit(draft(2L)).run())

@@ -98,15 +98,15 @@ class SnapshotManagerIntgSpec extends AnyFunSuite:
     }
   }
 
-  test("create fails on an out-of-order or duplicate seq (serial-per-process contract)") {
+  test("create fails on a seq lower than the previous snapshot's, and accepts an equal one") {
     withManager() { (_, manager) =>
       manager.create(refA, new Stateful("a"), 10L).run()
 
-      assertThrows[IllegalStateException](manager.create(refA, new Stateful("b"), 5L).run())  // seq < previous
-      assertThrows[IllegalStateException](manager.create(refA, new Stateful("c"), 10L).run()) // seq == previous
+      assertThrows[IllegalStateException](manager.create(refA, new Stateful("b"), 5L).run()) // seq < previous
 
-      // the failed calls burned no id: the next in-order snapshot is id 2
-      manager.create(refA, new Stateful("d"), 11L).run().metadata.id shouldBe 2L
+      // the failed call burned no id. An equal seq is a newer state that covers the same journal entries.
+      manager.create(refA, new Stateful("c"), 10L).run().metadata.id shouldBe 2L
+      manager.create(refA, new Stateful("d"), 11L).run().metadata.id shouldBe 3L
     }
   }
 

@@ -13,13 +13,13 @@ import io.parapet.runtime.Scheduler.{Deliver, SubmissionResult, Task, TaskQueue}
 import io.parapet.snapshot.{SnapshotManager, SnapshotStorage, Snapshotable}
 import io.parapet.{Codec, Event, ParConfig, Process, ProcessRef, Replayable}
 
-import java.util.concurrent.atomic.{AtomicBoolean, AtomicLong, AtomicReference}
+import java.util.concurrent.atomic.{AtomicBoolean, AtomicReference}
 import scala.collection.mutable.ListBuffer
 import scala.jdk.CollectionConverters.*
 import scala.util.{Failure, Success}
 import io.parapet.journal.effect.EffectKey
 
-import java.util.concurrent.{ConcurrentHashMap, ConcurrentLinkedQueue}
+import java.util.concurrent.ConcurrentHashMap
 
 /** The runtime state for a single parapet application: registry of running processes, supervision graph, event log, and
   * a handle to the [[Scheduler]] that drives them.
@@ -125,17 +125,8 @@ class Context[F[_]](
   private val graph     = java.util.concurrent.ConcurrentHashMap[ProcessRef.Unknown, ListBuffer[ProcessRef.Unknown]]()
   private val parents   = java.util.concurrent.ConcurrentHashMap[ProcessRef.Unknown, ProcessRef.Unknown]()
 
-  // Global monotonic delivery sequence. When the journal is on, the delivery journal owns it
-  private val seqCounter = new AtomicLong(0L)
-
-  /** Returns the next global delivery position for a snapshot-tracked but unjournalled delivery. */
-  def nextSeq(): F[Long] =
-    deliveryJournal.fold(effect.delay(seqCounter.incrementAndGet()))(_.advanceSequence())
-
   private[parapet] def continueSeqAfter(seq: Long): Unit =
-    deliveryJournal match
-      case Some(r) => r.continueAfter(seq)
-      case None    => seqCounter.updateAndGet(current => math.max(current, seq)); ()
+    deliveryJournal.foreach(_.continueAfter(seq))
 
   private var _scheduler: Scheduler[F] = _
 
@@ -534,6 +525,11 @@ object Context:
     private var lastSeq             = 0L
     private var lastSnapshotNanos   = Long.MinValue
 
+    def initLastSeq(seq: Long): Unit = {
+      require(seq >= 0, "seq >= 0 ")
+      if (lastSeq == 0) lastSeq = seq
+    }
+
     /** Records that the delivery at `seq` was consumed. The first delivery anchors the time-cadence window, so the
       * earliest time-triggered snapshot is one interval after the process first did work.
       */
@@ -542,6 +538,9 @@ object Context:
       eventsSinceSnapshot += 1
       lastSeq = seq
       if lastSnapshotNanos == Long.MinValue then lastSnapshotNanos = clock.nanoTime
+
+    /* only increments events counter */
+    def onDelivered(): Unit = onDelivered(lastSeq)
 
     /** Resets the cadence stats after a snapshot was taken. */
     def onSnapshot(): Unit =

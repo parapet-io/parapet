@@ -7,10 +7,8 @@ import org.scalatest.matchers.should.Matchers.*
 
 import java.nio.file.{Files, Path}
 import java.util.concurrent.TimeUnit
-import java.util.concurrent.atomic.AtomicReference
 import scala.concurrent.duration.*
 import scala.jdk.CollectionConverters.*
-import scala.util.Try
 
 /** The delivery journal on a [[JournalStoreLocal]]: what reaches the files, and when. */
 class DeliveryJournalSpec extends AnyFunSuite:
@@ -25,25 +23,31 @@ class DeliveryJournalSpec extends AnyFunSuite:
     try listing.iterator().asScala.map(_.getFileName.toString).toVector.sorted
     finally listing.close()
 
-  /** Opens `store`, as the runtime does, and runs `use` on a journal whose writer runs on a thread of its own. Then
-    * closes the journal and checks that the writer ended without a failure.
+  /** Opens `store`, as the runtime does, and runs `use` on a started journal. Then closes the journal, which fails if
+    * its writer did. TestIO runs a started fiber on the calling thread, so the writer gets a thread of its own, and
+    * `use` begins once the writer waits for work: close requires a started journal.
     */
   private def recording(store: JournalStore[TestIO], config: JournalConfig = JournalConfig(batchSize = 4))(
       use: DeliveryJournal[TestIO] => Unit
   ): Unit =
     store.open().unsafeRun()
     val journal = DeliveryJournal.fresh(store, config)
-    val outcome = new AtomicReference[Try[Unit]]()
-    val writer  = new Thread(() => outcome.set(Try(journal.runWriter.unsafeRun())), "delivery-journal-writer")
+    val writer  = new Thread(() => journal.start.unsafeRun(), "delivery-journal-writer")
     writer.start()
     try
+      awaitWaiting(writer)
       use(journal)
       journal.close().unsafeRun()
     finally
       writer.join(TimeUnit.SECONDS.toMillis(5L))
       if writer.isAlive then writer.interrupt()
     writer.isAlive shouldBe false
-    outcome.get().get
+
+  private def awaitWaiting(thread: Thread): Unit =
+    val waiting  = Set(Thread.State.WAITING, Thread.State.TIMED_WAITING)
+    val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5L)
+    while !waiting.contains(thread.getState) && System.nanoTime() < deadline do Thread.sleep(1L)
+    withClue("the journal writer did not start: ")(waiting should contain(thread.getState))
 
   test("close publishes the admitted deliveries, then closes the store, which records a clean stop") {
     val dir = Files.createTempDirectory("delivery-journal-spec")

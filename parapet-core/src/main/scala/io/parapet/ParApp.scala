@@ -169,11 +169,11 @@ trait ParApp[F[_]] extends FlowSyntax[F]:
           _                 <- context.bind(scheduler)
           deadLetterProcess <- deadLetter
           _                 <- context.boot(ps.toList :+ deadLetterProcess, interp)
+          _                 <- context.deliveryJournal.map(_.start).getOrElse(effectInstance.pure(()))
+          _                 <- context.effectJournal.map(_.start).getOrElse(effectInstance.pure(()))
           _                 <- scheduler.start
         yield ()
-      writers               = context.deliveryJournal.map(_.runWriter).toSeq ++ context.effectJournal.map(_.runWriter)
-      supervisedApplication = if writers.isEmpty then application else parallel.par(application +: writers)
-      _ <- supervisedApplication
+      _ <- effect.guarantee(application)(context.stopJournal)
     yield ()
 
   /** Standard JVM entry point; runs [[run]] under [[unsafeRun]]. Subclasses normally do not need to override this.

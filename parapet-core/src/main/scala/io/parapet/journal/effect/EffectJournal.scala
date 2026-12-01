@@ -34,7 +34,7 @@ final class EffectJournal[F[_]](store: EffectStore[F], config: JournalConfig)(us
     recorder.admit((process, entry)).void
 
   /** Writes admitted records until [[close]] is called. The runtime supervises this effect. */
-  private[parapet] def runWriter: F[Unit] = recorder.runWriter
+  private[parapet] def start: F[Unit] = recorder.start
 
   /** Writes all records admitted before this call returns. */
   def flush(): F[Unit] = recorder.flush()

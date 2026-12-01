@@ -15,4 +15,4 @@ final case class PathSegment(id: Int, kind: PathSegment.Kind) derives Codec {
 object PathSegment:
   // Cases are encoded by ordinal, so new cases are only appended.
   enum Kind derives Codec:
-    case Suspend, Async, Fork, Race, RaceLeft, RaceRight
+    case Suspend, Async, Race, RaceLeft, RaceRight, Fork
