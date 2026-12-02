@@ -3,7 +3,14 @@ package io.parapet.effect
 import org.scalatest.funsuite.AnyFunSuite
 import org.scalatest.matchers.should.Matchers.*
 
-import java.util.concurrent.{Callable, CancellationException, CountDownLatch, Executors, TimeUnit}
+import java.util.concurrent.{
+  Callable,
+  CancellationException,
+  CountDownLatch,
+  Executors,
+  RejectedExecutionException,
+  TimeUnit
+}
 import java.util.concurrent.atomic.{AtomicBoolean, AtomicReference}
 import scala.concurrent.duration.*
 
@@ -17,7 +24,7 @@ class ParIORuntimeSpec extends AnyFunSuite:
       case Outcome.Failed(error)    => throw error
       case Outcome.Canceled()       => fail("expected the fiber to succeed, but it was canceled")
 
-  private def testRuntime(asyncSize: Int = 2): ParIORuntime =
+  private def testRuntime(asyncMaxSize: Int = 8): ParIORuntime =
     new ParIORuntime(
       ParIORuntimeConfig(
         scheduler = ElasticPoolConfig(
@@ -27,7 +34,12 @@ class ParIORuntimeSpec extends AnyFunSuite:
           threadNamePrefix = "test-scheduler"
         ),
         parallel = FixedPoolConfig(2, "test-parallel"),
-        async = FixedPoolConfig(asyncSize, "test-async"),
+        async = ElasticPoolConfig(
+          coreSize = 0,
+          maxSize = asyncMaxSize,
+          keepAlive = 30.seconds,
+          threadNamePrefix = "test-async"
+        ),
         observer = ElasticPoolConfig(
           coreSize = 0,
           maxSize = 4,
@@ -91,8 +103,8 @@ class ParIORuntimeSpec extends AnyFunSuite:
     finally runtime.shutdown()
   }
 
-  test("observing a child makes progress when the bounded async pool is occupied") {
-    val runtime          = testRuntime(asyncSize = 1)
+  test("observing a child makes progress when the async pool is at its limit") {
+    val runtime          = testRuntime(asyncMaxSize = 1)
     val occupied         = new CountDownLatch(1)
     val release          = new CountDownLatch(1)
     val observerExecutor = Executors.newSingleThreadExecutor()
@@ -245,43 +257,30 @@ class ParIORuntimeSpec extends AnyFunSuite:
       runtime.shutdown()
   }
 
-  test("cancel completes a fiber that has not started so join cannot hang") {
-    val runtime      = testRuntime(asyncSize = 1)
-    val started      = new CountDownLatch(1)
-    val release      = new CountDownLatch(1)
+  // The async pool never queues a fiber, so a fiber that has not started exists only between its start and its
+  // thread picking it up. The cancel races that window: either path must leave join with an outcome.
+  test("join returns after a cancel that follows start at once, whether or not the fiber had started") {
+    val runtime      = testRuntime()
     val joinExecutor = Executors.newSingleThreadExecutor()
 
     try
-      val occupied = runtime.unsafeRun(
-        runtime.effect.start(
-          ParIO.delay {
-            started.countDown()
-            release.await()
-            ()
-          }
-        )
-      )
-      started.await(1, TimeUnit.SECONDS) shouldBe true
+      (1 to 200).foreach { _ =>
+        val fiber = runtime.unsafeRun(runtime.effect.start(ParIO.delay(42)))
+        runtime.unsafeRun(fiber.cancel)
 
-      val pending = runtime.unsafeRun(runtime.effect.start(ParIO.delay(42)))
-      runtime.unsafeRun(pending.cancel)
+        val joinTask = joinExecutor.submit(new Callable[Outcome[Int]]:
+          override def call(): Outcome[Int] =
+            runtime.unsafeRun(fiber.join))
 
-      val joinTask = joinExecutor.submit(new Callable[Outcome[Int]]:
-        override def call(): Outcome[Int] =
-          runtime.unsafeRun(pending.join))
-
-      joinTask.get(1, TimeUnit.SECONDS) shouldBe Outcome.Canceled()
-
-      release.countDown()
-      runtime.unsafeRun(occupied.join)
+        joinTask.get(1, TimeUnit.SECONDS) should (equal(Outcome.Canceled()).or(equal(Outcome.Succeeded(42))))
+      }
     finally
-      release.countDown()
       joinExecutor.shutdownNow()
       runtime.shutdown()
   }
 
   test("cancel after fiber completion does not interrupt a reused async pool thread") {
-    val runtime     = testRuntime(asyncSize = 1)
+    val runtime     = testRuntime(asyncMaxSize = 1)
     val started     = new CountDownLatch(1)
     val release     = new CountDownLatch(1)
     val interrupted = new AtomicBoolean(false)
@@ -290,15 +289,14 @@ class ParIORuntimeSpec extends AnyFunSuite:
       val completed = runtime.unsafeRun(runtime.effect.start(ParIO.delay(Thread.currentThread().getName)))
       succeededValue(runtime.unsafeRun(completed.join)) should startWith("test-async-")
 
-      val running = runtime.unsafeRun(
-        runtime.effect.start(
-          ParIO.delay {
-            started.countDown()
-            try release.await(2, TimeUnit.SECONDS)
-            catch case _: InterruptedException => interrupted.set(true)
-            ()
-          }
-        )
+      // The pool has one thread, so this fiber runs on the thread the completed one used.
+      val running = startWhenThreadIsFree(runtime)(
+        ParIO.delay {
+          started.countDown()
+          try release.await(2, TimeUnit.SECONDS)
+          catch case _: InterruptedException => interrupted.set(true)
+          ()
+        }
       )
       started.await(1, TimeUnit.SECONDS) shouldBe true
 
@@ -314,7 +312,7 @@ class ParIORuntimeSpec extends AnyFunSuite:
   }
 
   test("race restores interrupt status and cancels both tasks when caller is interrupted") {
-    val runtime        = testRuntime(asyncSize = 2)
+    val runtime        = testRuntime()
     val raceExecutor   = Executors.newSingleThreadExecutor()
     val raceThread     = new AtomicReference[Thread]()
     val leftStarted    = new CountDownLatch(1)
@@ -778,6 +776,17 @@ class ParIORuntimeSpec extends AnyFunSuite:
       releaseLoser.countDown()
       runtime.shutdown()
   }
+
+  /** Starts `fa` on an async pool at its limit: the start is refused until a thread is idle again. */
+  private def startWhenThreadIsFree[A](runtime: ParIORuntime)(fa: ParIO[A]): EffectFiber[ParIO, A] =
+    val deadline                         = System.nanoTime() + 1.second.toNanos
+    def attempt(): EffectFiber[ParIO, A] =
+      try runtime.unsafeRun(runtime.effect.start(fa))
+      catch
+        case _: RejectedExecutionException if System.nanoTime() < deadline =>
+          Thread.sleep(10)
+          attempt()
+    attempt()
 
   private def eventuallyCancelled(leftCancelled: AtomicBoolean, rightCancelled: AtomicBoolean): Unit =
     val deadline = System.nanoTime() + 1.second.toNanos

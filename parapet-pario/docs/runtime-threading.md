@@ -88,6 +88,9 @@ So:
 DSL `background(...)` also calls `effect.start(...)`, so it uses the async pool too. Unlike `fork(...)`, it does not
 hold the process until it ends.
 
+The async pool is elastic. A fiber keeps its thread while it waits (a `join`, a `sleep`, a `blocking` step), so on a
+fixed pool fibers that wait on each other deadlock once every thread is waiting.
+
 ## `offload(...)`
 
 DSL `offload(...)` eventually calls:
@@ -102,6 +105,9 @@ So:
 
 - `offload(...)` uses the blocking pool
 - it no longer competes with scheduler workers or finite parallel work
+
+The journal writers, the effect log appends and the snapshot writer start with `effect.startBlocking(...)` too: they
+wait for work and write files.
 
 ## `ParIO.blocking(...)`
 

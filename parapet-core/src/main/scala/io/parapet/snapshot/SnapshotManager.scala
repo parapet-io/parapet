@@ -18,8 +18,8 @@ import java.util.concurrent.atomic.{AtomicBoolean, AtomicLong}
   * Ids continue across restarts: the first snapshot of a ref in a run is numbered after the latest one already in
   * storage. Snapshots of *different* processes may be created concurrently; for a *single* process, [[create]] /
   * [[createAsync]] must be called serially. A call whose `seq` is lower than that process's previous snapshot's fails -
-  * it signals a concurrent/out-of-order call, and therefore a torn read of the mutating state. An equal `seq` is a newer
-  * state that covers the same journal entries; ids order the snapshots.
+  * it signals a concurrent/out-of-order call, and therefore a torn read of the mutating state. An equal `seq` is a
+  * newer state that covers the same journal entries; ids order the snapshots.
   */
 final class SnapshotManager[F[_]] private (
     storage: SnapshotStorage[F],
@@ -164,8 +164,9 @@ final class SnapshotManager[F[_]] private (
         signal.complete(()).void
     }
 
+  // The worker waits for snapshots and writes files, so it runs on the blocking pool.
   private def startWorker(): F[Unit] =
-    effect.start(drainLoop).void
+    effect.startBlocking(drainLoop).void
 
 object SnapshotManager:
 

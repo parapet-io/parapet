@@ -40,8 +40,13 @@ class SchedulerRegressionSpec extends AnyFunSuite:
         ),
         // Keep the public parallel pool equally small to prove scheduler workers do not occupy it.
         parallel = FixedPoolConfig(2, "reg-parallel"),
-        // Keep async larger so the regression isolates submitter starvation on the parallel pool.
-        async = FixedPoolConfig(6, "reg-async"),
+        // Keep async unbounded so the regression isolates submitter starvation on the parallel pool.
+        async = ElasticPoolConfig(
+          coreSize = 0,
+          maxSize = Int.MaxValue,
+          keepAlive = 30.seconds,
+          threadNamePrefix = "reg-async"
+        ),
         observer = ElasticPoolConfig(
           coreSize = 0,
           maxSize = 16,

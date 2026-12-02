@@ -54,6 +54,8 @@ final class Recorder[F[_], A] private (
 
   /** Starts the writer, which publishes requested batches until [[close]]. A recorder is started once.
     *
+    * The writer waits for work and writes to the sink, so it runs on the blocking pool.
+    *
     * A writer that fails, fails the recorder: every operation waiting for durability, and every later one, fails with
     * its error.
     */
@@ -61,7 +63,7 @@ final class Recorder[F[_], A] private (
     // Marking and starting are one step, so a recorder marked started always has a writer.
     effect.uncancellable(_ =>
       effect.delay(markStarted()) >>
-        effect.start(writerLoop().handleErrorWith(error => effect.delay(fail(error)).void)).void
+        effect.startBlocking(writerLoop().handleErrorWith(error => effect.delay(fail(error)).void)).void
     )
 
   /** Assigns the next identifier and admits `data`. Identifier assignment and insertion are one atomic operation.

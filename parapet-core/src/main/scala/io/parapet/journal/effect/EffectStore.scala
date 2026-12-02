@@ -132,10 +132,10 @@ final class EffectStore[F[_]](config: JournalConfig, clock: Clock = Clock())(usi
       effect.delay(batches.map(batch => getOrCreateLog(batch.process) -> batch))
 
     // Every fiber starts before any is joined, and all are joined before a failure is raised, so no fiber still
-    // writes when the store is closed.
+    // writes when the store is closed. An append writes a file, so it runs on the blocking pool.
     val writeBatches = (prepared: Vector[(EffectLog, Batch)]) =>
       Monad
-        .sequence(prepared.map((log, batch) => effect.start(append(log, batch))))
+        .sequence(prepared.map((log, batch) => effect.startBlocking(append(log, batch))))
         .flatMap(fibers => Monad.sequence(fibers.map(_.join)))
         .flatMap(outcomes =>
           Monad.sequence(outcomes.map[F[AppendResult]] {
