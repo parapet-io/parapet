@@ -24,6 +24,9 @@ final class Recovery[F[_]](context: Context[F], interpreter: Interpreter[F])(usi
   // tracks seq per process
   private val processSeqTracker = scala.collection.mutable.Map.empty[ProcessRef.Unknown, Long]
 
+  // Per process, the journal entries replay skipped because the restored snapshot already covers them.
+  private val skippedEntries = scala.collection.mutable.Map.empty[ProcessRef.Unknown, Long]
+
   /** Advances the delivery-sequence and envelope-id counters past what the journals already hold. An effect log can
     * hold a `seq` above every delivery, an orphan whose delivery was lost, and a new delivery must not get it again.
     */
@@ -127,7 +130,7 @@ final class Recovery[F[_]](context: Context[F], interpreter: Interpreter[F])(usi
   private def replay(): F[Unit] =
     context.readJournal(0L).flatMap { entries =>
       entries.foldLeft(effect.pure(()))((acc, entry) => acc >> replay(entry))
-    }
+    } >> effect.delay(logSkippedEntries())
 
   private def replay(entry: JournalEntry): F[Unit] =
     context.getProcessState(entry.receiver) match
@@ -140,7 +143,7 @@ final class Recovery[F[_]](context: Context[F], interpreter: Interpreter[F])(usi
       case Some(state) =>
         if entry.seq > processSeq(state.process.ref)
         then replayDeliver(entry)
-        else effect.delay(logger.warn(s"replay entry.seq=${entry.seq} <= process.seq${processSeq(state.process.ref)}"))
+        else effect.delay(skippedEntries.updateWith(state.process.ref)(count => Some(count.getOrElse(0L) + 1)))
       case None =>
         effect.raiseError(
           new IllegalStateException(s"replay: no process for receiver ${entry.receiver} at seq ${entry.seq}")
@@ -182,6 +185,12 @@ final class Recovery[F[_]](context: Context[F], interpreter: Interpreter[F])(usi
       case Outcome.Succeeded(()) => effect.pure(())
       case Outcome.Failed(error) => effect.raiseError(error)
       case Outcome.Canceled()    => effect.pure(())
+    }
+
+  /** One line per process: the journal is not truncated after a snapshot, so skipped entries are expected. */
+  private def logSkippedEntries(): Unit =
+    skippedEntries.foreach { (ref, count) =>
+      logger.info(s"replay skipped $count journal entries of $ref, covered by its snapshot at seq ${processSeq(ref)}")
     }
 
   private def processSeq(ref: ProcessRef.Unknown): Long = processSeqTracker.getOrElse(ref, 0L)
