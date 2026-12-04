@@ -2,11 +2,12 @@ package io.parapet.runtime
 
 import io.parapet.dsl.Dsl.*
 import io.parapet.dsl.{Dsl, Free, FunctionK, ~>}
+import io.parapet.effect.Fiber.RuntimeFiber
 import io.parapet.effect.Monad.*
 import io.parapet.effect.{Cancellable, Deferred, Effect, EffectFiber, Fiber, Outcome}
 import io.parapet.exceptions.{RecordedEffectException, RecoveryContractViolation}
 import io.parapet.journal.effect.{EffectEntry, EffectKey, EffectOutcome, FailureData, PathSegment}
-import io.parapet.runtime.Context.ProcessState
+import io.parapet.runtime.Context.{FiberTracker, ProcessState}
 import io.parapet.runtime.Scheduler.{Deliver, ProcessQueueIsFull}
 import io.parapet.runtime.Scope
 import io.parapet.{Codec, Event, Process, ProcessRef}
@@ -81,7 +82,7 @@ object DslInterpreter:
         scope: Scope,
         recording: Recording
     ): ([x] =>> FlowOp[F, x]) ~> F =
-      interpretIn(sender, processState, scope, recording, new AtomicInteger(0))
+      interpretIn(sender, processState, scope, recording, new AtomicInteger(0), processState.fibers)
 
     /** Interprets ops in a branch that has started: `counter` holds the last number the branch took. */
     private def interpretIn(
@@ -89,27 +90,23 @@ object DslInterpreter:
         processState: ProcessState[F],
         scope: Scope,
         recording: Recording,
-        counter: AtomicInteger
+        counter: AtomicInteger,
+        fiberTracker: FiberTracker[F]
     ): ([x] =>> FlowOp[F, x]) ~> F =
       // A nested program of the same branch: the same recording and the same counter.
       def same(next: Scope): ([x] =>> FlowOp[F, x]) ~> F =
-        interpretIn(sender, processState, next, recording, counter)
+        interpretIn(sender, processState, next, recording, counter, fiberTracker)
 
       // A body that records nothing. Nothing under Off takes a number, so the counter is never read.
       def off: ([x] =>> FlowOp[F, x]) ~> F =
-        interpretIn(sender, processState, scope, Recording.Off, counter)
+        interpretIn(sender, processState, scope, Recording.Off, counter, fiberTracker)
 
       def refuse[A](reason: String): F[A] =
         effect.raiseError(RecoveryContractViolation(processState.process.ref, reason))
 
       // A new branch at `key`, with a counter of its own.
       def branch(key: EffectKey): ([x] =>> FlowOp[F, x]) ~> F =
-        interpretIn(sender, processState, scope, Recording.Branch(key), new AtomicInteger(0))
-
-      // Starts a fiber that holds the process lock until it ends. A cancel cannot land between the start and the
-      // tracking, so no such fiber runs untracked.
-      def startTracked[B](start: F[EffectFiber[F, B]]): F[EffectFiber[F, B]] =
-        effect.uncancellable(_ => start.flatMap(fiber => processState.fibers.add(fiber).map(_ => fiber)))
+        interpretIn(sender, processState, scope, Recording.Branch(key), new AtomicInteger(0), fiberTracker)
 
       // Nothing waits for the outcome of `work`, so its failure is logged.
       def logFailure(what: String, work: F[Unit]): F[Unit] =
@@ -169,7 +166,7 @@ object DslInterpreter:
                         // The parent takes the number before the body starts, so the body's prefix does not depend
                         // on which fiber runs first.
                         key   <- effect.delay(nextKey(prefix, counter, PathSegment.Kind.Fork))
-                        fiber <- startTracked(effect.start(body.foldMap(branch(key))))
+                        fiber <- trackBackground(fiberTracker, body.foldMap(branch(key)), effect.pure(()))
                       yield Fiber
                         .RuntimeFiber(
                           recordedFork(processState.process.ref, key, codec.asInstanceOf[Codec[Any]], fiber)
@@ -177,7 +174,9 @@ object DslInterpreter:
                         .asInstanceOf[A]
 
                 case Recording.Off =>
-                  startTracked(effect.start(body.foldMap(off))).map(fiber => Fiber.RuntimeFiber(fiber).asInstanceOf[A])
+                  trackBackground(fiberTracker, body.foldMap(off)).map(fiber =>
+                    Fiber.RuntimeFiber(fiber).asInstanceOf[A]
+                  )
 
             case delay: Delay[F] =>
               if context.replaying then effect.pure(()) else effect.sleep(delay.duration)
@@ -235,29 +234,30 @@ object DslInterpreter:
 
             case Offload(body) =>
               val offloaded = logFailure("offload", body().asInstanceOf[DslF[F, Unit]].foldMap(off))
-              startTracked(effect.startBlocking(offloaded)).map(_ => ().asInstanceOf[A])
+              // todo drop startBlocking and pass ExecutionContext directly
+              effect.uncancellable(_ =>
+                effect
+                  .startBlocking(offloaded)
+                  .flatMap(fiber =>
+                    processState.fibers.add(UUID.randomUUID().toString, fiber).map(_ => ().asInstanceOf[A])
+                  )
+              )
 
             case Background(_) if context.replaying =>
               effect.pure(NotStarted.asInstanceOf[A])
 
             case Background(body) =>
-              val id   = UUID.randomUUID().toString
-              val jobs = processState.background
-              val job  = logFailure("background job", body().asInstanceOf[DslF[F, Unit]].foldMap(off))
-              for
-                tracked <- Deferred[F, Unit]()
-                // The job waits until it is tracked, so it cannot end, and leave the tracker, before it is in it.
-                fiber <- effect.uncancellable(_ =>
-                  effect
-                    .start(effect.guarantee(tracked.get >> job)(jobs.remove(id)))
-                    .flatMap(fiber => jobs.add(id, fiber) >> tracked.complete(()).map(_ => fiber))
-                )
-              yield Fiber
-                .RuntimeFiber(new EffectFiber[F, Unit]:
-                  def join: F[Outcome[Unit]] = fiber.join
-                  // A job cancelled before it starts runs no finalizer, so the cancel removes it.
-                  def cancel: F[Unit] = fiber.cancel >> jobs.remove(id))
-                .asInstanceOf[A]
+              val backgroundFibers = new FiberTracker[F]()
+              trackBackground(
+                processState.background,
+                logFailure(
+                  "background job",
+                  body()
+                    .asInstanceOf[DslF[F, Unit]]
+                    .foldMap(interpretIn(sender, processState, scope, Recording.Off, counter, backgroundFibers))
+                ) >> backgroundFibers.waitForCompletion,
+                backgroundFibers.close
+              ).map(fiber => Fiber.RuntimeFiber(fiber).asInstanceOf[A])
 
             case Register(parent, process: Process[F, ?] @unchecked) =>
               if context.replaying then context.register(parent, process).void
@@ -430,3 +430,20 @@ object DslInterpreter:
           case _                  => effect.pure(())
         }
       }
+
+    private def trackBackground[A](tracker: FiberTracker[F], body: F[A]): F[EffectFiber[F, A]] =
+      trackBackground(tracker, body, effect.pure(()))
+
+    private def trackBackground[A](tracker: FiberTracker[F], body: F[A], onCancel: => F[Unit]): F[EffectFiber[F, A]] =
+      val id = UUID.randomUUID().toString
+      for {
+        tracked <- Deferred[F, Unit]()
+        fiber   <- effect.uncancellable { _ =>
+          effect
+            .start(effect.guarantee(tracked.get >> body)(tracker.remove(id)))
+            .flatMap(fiber => tracker.add(id, fiber) >> tracked.complete(()).map(_ => fiber))
+        }
+      } yield new EffectFiber[F, A]:
+        def join: F[Outcome[A]] = fiber.join
+        // A job cancelled before it starts runs no finalizer, so the cancel removes it.
+        def cancel: F[Unit] = fiber.cancel >> onCancel >> tracker.remove(id)

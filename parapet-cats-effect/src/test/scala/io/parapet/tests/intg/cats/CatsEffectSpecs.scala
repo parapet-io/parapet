@@ -27,6 +27,8 @@ class AskSpec extends io.parapet.tests.intg.AskSpec[IO] with BasicCatsEffectSpec
 
 class BlockingSpec extends io.parapet.tests.intg.BlockingSpec[IO] with BasicCatsEffectSpec
 
+class BackgroundSpec extends io.parapet.tests.intg.BackgroundSpec[IO] with BasicCatsEffectSpec
+
 class ChannelSpec extends io.parapet.tests.intg.ChannelSpec[IO] with BasicCatsEffectSpec
 
 class DslSpec extends io.parapet.tests.intg.DslSpec[IO] with BasicCatsEffectSpec

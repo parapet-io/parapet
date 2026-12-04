@@ -341,64 +341,38 @@ object Context:
         case Some(s) => build(s).map(Some(_))
         case None    => effect.raiseError(new IllegalStateException(s"$name is enabled but no storage was provided"))
 
-  /** The fibers a delivery started that hold the process lock until they end: its forks and offloads. The scheduler
-    * waits for them before it releases the lock, then clears them.
-    */
-  final class FiberTracker[F[_]](using effect: Effect[F]):
-    // Newest first; the list only grows until it is cleared.
-    private val fibers = new AtomicReference[List[EffectFiber[F, ?]]](Nil)
-
-    /** Tracks `fiber` until the tracker is cleared. */
-    def add(fiber: EffectFiber[F, ?]): F[Unit] =
-      effect.delay {
-        fibers.updateAndGet(fiber :: _)
-        ()
-      }
-
-    /** Suspends until every tracked fiber has ended, including the ones a tracked fiber starts while it runs. */
-    def waitForCompletion: F[Unit] =
-      def awaitNewerThan(awaited: Int): F[Unit] =
-        effect.delay(fibers.get()).flatMap { all =>
-          val newer = all.take(all.size - awaited)
-          if newer.isEmpty then effect.pure(())
-          else Monad.sequenceDiscard(newer.map(_.join.void)) >> awaitNewerThan(all.size)
-        }
-      awaitNewerThan(0)
-
-    /** Drops all bookkeeping; the scheduler clears after waiting. */
-    def clear: F[Unit] =
-      effect.delay {
-        fibers.set(Nil)
-        ()
-      }
-
-    /** Number of tracked fibers. */
-    def size: F[Int] =
-      effect.delay(fibers.get().size)
-
-    /** Cancels every tracked fiber. */
-    def cancelAll: F[Unit] =
-      effect.delay(fibers.get()).flatMap(all => Monad.sequenceDiscard(all.map(_.cancel)))
-
-  /** The background jobs of a process, each from its start until it ends. They do not hold the process lock; they are
-    * cancelled when the process stops.
-    */
-  final class BackgroundTracker[F[_]](using effect: Effect[F]) {
-    private val tasks = ConcurrentHashMap[String, EffectFiber[F, ?]]()
+  final class FiberTracker[F[_]](using effect: Effect[F]) {
+    private val tasks  = ConcurrentHashMap[String, EffectFiber[F, ?]]()
+    private val closed = new AtomicBoolean()
 
     def add(id: String, fiber: EffectFiber[F, ?]): F[Unit] =
-      effect.delay(tasks.put(id, fiber))
+      effect.delay {
+        require(!closed.get())
+        tasks.compute(
+          id,
+          (_, old) => {
+            require(old == null, "duplicated id: " + id)
+            fiber
+          }
+        )
+      }
 
     def remove(id: String): F[Unit] =
       effect.delay(tasks.remove(id))
 
-    def cancelAll: F[Unit] =
+    def waitForCompletion: F[Unit] =
+      effect.delay(tasks.values().asScala.toList).flatMap(all => Monad.sequenceDiscard(all.map(_.join.void)))
+
+    def size: F[Int] =
+      effect.delay(tasks.size)
+
+    private def cancelAll: F[Unit] =
       effect.delay(tasks.values().asScala.toList).flatMap(all => Monad.sequenceDiscard(all.map(_.cancel)))
 
     def clear: F[Unit] =
       effect.delay(tasks.clear())
 
-    def cancelAndClear: F[Unit] = cancelAll >> clear
+    def close: F[Unit] = cancelAll >> clear
   }
 
   /** Per-process runtime state held by the [[Context]].
@@ -424,7 +398,7 @@ object Context:
     private val stoppedRef        = new AtomicBoolean(false)
     private val suspendedRef      = new AtomicBoolean(false)
     private val fiberTracker      = new FiberTracker[F]
-    private val backgroundTracker = new BackgroundTracker[F]()
+    private val backgroundTracker = new FiberTracker[F]()
     private val processLock       = new ProcessState.ProcessLock[F]
 
     /** Snapshot-cadence bookkeeping.
@@ -442,7 +416,7 @@ object Context:
       fiberTracker
 
     /** The background jobs of this process. */
-    def background: BackgroundTracker[F] =
+    def background: FiberTracker[F] =
       backgroundTracker
 
     /** Non-blocking enqueue; returns `false` when the mailbox is full. */
@@ -536,8 +510,8 @@ object Context:
       lastSeq = seq
       if lastSnapshotNanos == Long.MinValue then lastSnapshotNanos = clock.nanoTime
 
-    /** Records that a delivery with no `seq`, one that is not journaled, was consumed. It counts toward the cadence, and
-      * the snapshot boundary stays where it is.
+    /** Records that a delivery with no `seq`, one that is not journaled, was consumed. It counts toward the cadence,
+      * and the snapshot boundary stays where it is.
       */
     def onDelivered(): Unit = onDelivered(lastSeq)
 
