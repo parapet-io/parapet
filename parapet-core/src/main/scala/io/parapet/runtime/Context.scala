@@ -6,16 +6,19 @@ import io.parapet.effect.Queue.ChannelType
 import io.parapet.effect.*
 import io.parapet.exceptions.UnknownProcessException
 import io.parapet.journal.*
+import io.parapet.journal.effect.{EffectEntry, EffectJournal, EffectStore}
 import io.parapet.runtime.Context.*
 import io.parapet.runtime.DslInterpreter.Interpreter
 import io.parapet.runtime.Scheduler.{Deliver, SubmissionResult, Task, TaskQueue}
 import io.parapet.snapshot.{SnapshotManager, SnapshotStorage, Snapshotable}
 import io.parapet.{Codec, Event, ParConfig, Process, ProcessRef, Replayable}
 
-import java.util.concurrent.atomic.{AtomicBoolean, AtomicLong, AtomicReference}
+import java.util.concurrent.atomic.{AtomicBoolean, AtomicReference}
 import scala.collection.mutable.ListBuffer
 import scala.jdk.CollectionConverters.*
 import scala.util.{Failure, Success}
+
+import java.util.concurrent.ConcurrentHashMap
 
 /** The runtime state for a single parapet application: registry of running processes, supervision graph, event log, and
   * a handle to the [[Scheduler]] that drives them.
@@ -36,7 +39,8 @@ class Context[F[_]](
     config: ParConfig,
     val eventTransformers: EventTransformers,
     private[parapet] val snapshotManager: Option[SnapshotManager[F]],
-    private[parapet] val deliveryJournal: Option[DeliveryJournal[F]]
+    private[parapet] val deliveryJournal: Option[DeliveryJournal[F]],
+    private[parapet] val effectJournal: Option[EffectJournal[F]]
 )(using effect: Effect[F]):
   self =>
 
@@ -83,6 +87,17 @@ class Context[F[_]](
   private[parapet] def admit(draft: JournalDraft): F[Long] =
     deliveryJournal.fold(effect.raiseError[Long](new IllegalStateException("journal is not enabled")))(_.admit(draft))
 
+  /** Admits a recorded effect outcome of `process` to the effect journal. Only valid when journalling is on (the caller
+    * reaches this only for an operation recorded under a journaled delivery).
+    */
+  private[parapet] def admitEffect(process: ProcessRef.Unknown, entry: EffectEntry): F[Unit] =
+    effectJournal.fold(effect.raiseError[Unit](new IllegalStateException("journal is not enabled")))(
+      _.admit(process, entry)
+    )
+
+  /** The largest encoded effect record the effect journal accepts. */
+  private[parapet] def maxEffectEntryBytes: Int = config.journal.maxEntryBytes
+
   /** Encode lazily before the recorder can assign a delivery sequence. */
   private[parapet] def encodeEvent[A <: Event](event: A, codec: Codec[A]): F[Array[Byte]] =
     effect.suspend {
@@ -91,9 +106,12 @@ class Context[F[_]](
         case Failure(error)   => effect.raiseError(error)
     }
 
-  /** Stops the journal, publishing any buffered tail. No-op when the journal is off. */
+  /** Stops the journals, publishing any buffered tail: the effect journal first, so a crash between the two leaves
+    * outcomes without their delivery, which replay never reads, and not deliveries without their outcomes. No-op when
+    * the journal is off.
+    */
   def stopJournal: F[Unit] =
-    deliveryJournal.fold(effect.pure(()))(_.close())
+    effect.guarantee(effectJournal.fold(effect.pure(()))(_.close()))(deliveryJournal.fold(effect.pure(()))(_.close()))
 
   /** Recorded deliveries with `seq > afterSeq` in ascending order, or empty when the journal is off. */
   def readJournal(afterSeq: Long): F[Vector[JournalEntry]] =
@@ -103,17 +121,8 @@ class Context[F[_]](
   private val graph     = java.util.concurrent.ConcurrentHashMap[ProcessRef.Unknown, ListBuffer[ProcessRef.Unknown]]()
   private val parents   = java.util.concurrent.ConcurrentHashMap[ProcessRef.Unknown, ProcessRef.Unknown]()
 
-  // Global monotonic delivery sequence. When the journal is on, the delivery journal owns it
-  private val seqCounter = new AtomicLong(0L)
-
-  /** Returns the next global delivery position for a snapshot-tracked but unjournalled delivery. */
-  def nextSeq(): F[Long] =
-    deliveryJournal.fold(effect.delay(seqCounter.incrementAndGet()))(_.advanceSequence())
-
   private[parapet] def continueSeqAfter(seq: Long): Unit =
-    deliveryJournal match
-      case Some(r) => r.continueAfter(seq)
-      case None    => seqCounter.updateAndGet(current => math.max(current, seq)); ()
+    deliveryJournal.foreach(_.continueAfter(seq))
 
   private var _scheduler: Scheduler[F] = _
 
@@ -256,6 +265,9 @@ class Context[F[_]](
   /** Durable journal delivery-sequence high-water, if any; seeds the delivery counter at boot. */
   private[parapet] def journalMaxSeq: F[Option[Long]] = deliveryJournal.fold(effect.pure(Option.empty[Long]))(_.maxSeq)
 
+  /** The highest delivery `seq` in any effect log, if any; it also seeds the delivery counter at boot. */
+  private[parapet] def effectsMaxSeq: F[Option[Long]] = effectJournal.fold(effect.pure(Option.empty[Long]))(_.maxSeq)
+
   /** Durable journal envelope-id high-water, if any. */
   private[parapet] def journalMaxEnvelopeId: F[Option[Long]] =
     deliveryJournal.fold(effect.pure(Option.empty[Long]))(_.maxEnvelopeId)
@@ -302,7 +314,7 @@ object Context:
       eventTransformers: EventTransformers,
       snapshotStorage: Option[SnapshotStorage[F]] = None,
       journalStorage: Option[JournalStore[F]] = None
-  )(using effect: Effect[F]): F[Context[F]] =
+  )(using effect: Effect[F], parallel: Parallel[F]): F[Context[F]] =
     for
       snapshots <- buildWithStorage(config.snapshot.enabled, snapshotStorage, "snapshotting")(
         SnapshotManager[F](_, Clock(), config.snapshot.queueCapacity)
@@ -311,7 +323,14 @@ object Context:
       deliveryJournal <- buildWithStorage(config.journal.enabled, journalStorage, "journal")(store =>
         store.open().map(_ => DeliveryJournal.fresh(store, config.journal))
       )
-    yield new Context[F](config, eventTransformers, snapshots, deliveryJournal)
+      // The effect logs are local files under the journal's data directory, whatever the delivery store is. The effect
+      // journal closes its store when it stops.
+      effectJournal <-
+        if !config.journal.enabled then effect.pure(None)
+        else
+          val store = new EffectStore[F](config.journal)
+          store.open().map(_ => Some(new EffectJournal[F](store, config.journal)))
+    yield new Context[F](config, eventTransformers, snapshots, deliveryJournal, effectJournal)
 
   private def buildWithStorage[F[_], S, M](enabled: Boolean, storage: Option[S], name: String)(
       build: S => F[M]
@@ -322,56 +341,65 @@ object Context:
         case Some(s) => build(s).map(Some(_))
         case None    => effect.raiseError(new IllegalStateException(s"$name is enabled but no storage was provided"))
 
-  /** Pairs an offloaded operation with the [[Deferred]] that records how it completed.
+  /** The fibers a delivery started that hold the process lock until they end: its forks and offloads. The scheduler
+    * waits for them before it releases the lock, then clears them.
     */
-  final private case class OffloadHandle[F[_]](
-      fiber: EffectFiber[F, Unit],
-      completion: Deferred[F, Either[Throwable, Unit]]
-  )
+  final class FiberTracker[F[_]](using effect: Effect[F]):
+    // Newest first; the list only grows until it is cleared.
+    private val fibers = new AtomicReference[List[EffectFiber[F, ?]]](Nil)
 
-  /** Bookkeeping for offloaded operations spawned by a single process.
-    *
-    * The scheduler tracks them so it can wait for completion before releasing the process lock.
-    */
-  final class OffloadTracker[F[_]](using effect: Effect[F]):
-    private val signals = new AtomicReference[List[OffloadHandle[F]]](Nil)
-
-    /** Add offloaded operation to tracking.
-      */
-    def add(fiber: EffectFiber[F, Unit], completion: Deferred[F, Either[Throwable, Unit]]): F[Unit] =
+    /** Tracks `fiber` until the tracker is cleared. */
+    def add(fiber: EffectFiber[F, ?]): F[Unit] =
       effect.delay {
-        signals.updateAndGet(list => list :+ OffloadHandle(fiber, completion))
+        fibers.updateAndGet(fiber :: _)
         ()
       }
 
-    /** Suspends until every recorded offloaded operation has signalled completion, then re-raises the first failure if
-      * any offload op failed.
-      */
+    /** Suspends until every tracked fiber has ended, including the ones a tracked fiber starts while it runs. */
     def waitForCompletion: F[Unit] =
-      Monad.sequence(signals.get().map(_.completion.get)).flatMap { outcomes =>
-        outcomes.collectFirst { case Left(error) => error } match
-          case Some(error) => effect.raiseError(error)
-          case None        => effect.pure(())
-      }
+      def awaitNewerThan(awaited: Int): F[Unit] =
+        effect.delay(fibers.get()).flatMap { all =>
+          val newer = all.take(all.size - awaited)
+          if newer.isEmpty then effect.pure(())
+          else Monad.sequenceDiscard(newer.map(_.join.void)) >> awaitNewerThan(all.size)
+        }
+      awaitNewerThan(0)
 
     /** Drops all bookkeeping; the scheduler clears after waiting. */
     def clear: F[Unit] =
       effect.delay {
-        signals.set(Nil)
+        fibers.set(Nil)
         ()
       }
 
-    /** Number of currently-tracked offloaded operations. */
+    /** Number of tracked fibers. */
     def size: F[Int] =
-      effect.pure(signals.get().size)
+      effect.delay(fibers.get().size)
 
-    /** Cancels every tracked offload operation.
-      */
+    /** Cancels every tracked fiber. */
     def cancelAll: F[Unit] =
-      for
-        _ <- Monad.sequenceDiscard(signals.get().map(_.fiber.cancel))
-        _ <- Monad.sequenceDiscard(signals.get().map(_.completion.complete(Right(())).void))
-      yield ()
+      effect.delay(fibers.get()).flatMap(all => Monad.sequenceDiscard(all.map(_.cancel)))
+
+  /** The background jobs of a process, each from its start until it ends. They do not hold the process lock; they are
+    * cancelled when the process stops.
+    */
+  final class BackgroundTracker[F[_]](using effect: Effect[F]) {
+    private val tasks = ConcurrentHashMap[String, EffectFiber[F, ?]]()
+
+    def add(id: String, fiber: EffectFiber[F, ?]): F[Unit] =
+      effect.delay(tasks.put(id, fiber))
+
+    def remove(id: String): F[Unit] =
+      effect.delay(tasks.remove(id))
+
+    def cancelAll: F[Unit] =
+      effect.delay(tasks.values().asScala.toList).flatMap(all => Monad.sequenceDiscard(all.map(_.cancel)))
+
+    def clear: F[Unit] =
+      effect.delay(tasks.clear())
+
+    def cancelAndClear: F[Unit] = cancelAll >> clear
+  }
 
   /** Per-process runtime state held by the [[Context]].
     *
@@ -392,11 +420,12 @@ object Context:
       clock: Clock
   )(using effect: Effect[F]):
 
-    private val terminatedRef  = new AtomicBoolean(false)
-    private val stoppedRef     = new AtomicBoolean(false)
-    private val suspendedRef   = new AtomicBoolean(false)
-    private val offloadTracker = new OffloadTracker[F]
-    private val processLock    = new ProcessState.ProcessLock[F]
+    private val terminatedRef     = new AtomicBoolean(false)
+    private val stoppedRef        = new AtomicBoolean(false)
+    private val suspendedRef      = new AtomicBoolean(false)
+    private val fiberTracker      = new FiberTracker[F]
+    private val backgroundTracker = new BackgroundTracker[F]()
+    private val processLock       = new ProcessState.ProcessLock[F]
 
     /** Snapshot-cadence bookkeeping.
       */
@@ -408,9 +437,13 @@ object Context:
     /** Whether this process opts into delivery and effect recovery. */
     val replayable: Boolean = process.isInstanceOf[Replayable]
 
-    /** Bookkeeping for offloaded operations spawned by this process. */
-    def offloads: OffloadTracker[F] =
-      offloadTracker
+    /** The forks and offloads of the current delivery. */
+    def fibers: FiberTracker[F] =
+      fiberTracker
+
+    /** The background jobs of this process. */
+    def background: BackgroundTracker[F] =
+      backgroundTracker
 
     /** Non-blocking enqueue; returns `false` when the mailbox is full. */
     def tryPut(task: Task[F]): F[Boolean] =
@@ -441,9 +474,9 @@ object Context:
     def stopped: F[Boolean] =
       effect.pure(stoppedRef.get())
 
-    /** True if the process has any in-flight offloaded operations. */
-    def hasOffloads: F[Boolean] =
-      offloads.size.map(_ > 0)
+    /** True if the current delivery has tracked forks or offloads, ended or not. */
+    def hasFibers: F[Boolean] =
+      fibers.size.map(_ > 0)
 
     /** True if a worker currently holds the per-process lock. */
     def acquired: F[Boolean] =
@@ -488,6 +521,12 @@ object Context:
     private var lastSeq             = 0L
     private var lastSnapshotNanos   = Long.MinValue
 
+    /** Sets the snapshot boundary of a restored state, before any delivery is consumed. */
+    def initLastSeq(seq: Long): Unit = {
+      require(seq >= 0, "seq >= 0 ")
+      if (lastSeq == 0) lastSeq = seq
+    }
+
     /** Records that the delivery at `seq` was consumed. The first delivery anchors the time-cadence window, so the
       * earliest time-triggered snapshot is one interval after the process first did work.
       */
@@ -496,6 +535,11 @@ object Context:
       eventsSinceSnapshot += 1
       lastSeq = seq
       if lastSnapshotNanos == Long.MinValue then lastSnapshotNanos = clock.nanoTime
+
+    /** Records that a delivery with no `seq`, one that is not journaled, was consumed. It counts toward the cadence, and
+      * the snapshot boundary stays where it is.
+      */
+    def onDelivered(): Unit = onDelivered(lastSeq)
 
     /** Resets the cadence stats after a snapshot was taken. */
     def onSnapshot(): Unit =
@@ -513,7 +557,9 @@ object Context:
       eventsSinceSnapshot >= maxEvents ||
         (maxIntervalMillis > 0 && dirty && clock.nanoTime - lastSnapshotNanos >= maxIntervalMillis * NanosPerMilli)
 
-    /** Position of the most recent consumed delivery - the seq a snapshot taken now corresponds to. */
+    /** The snapshot boundary: the `seq` of the last journaled delivery the state includes, which a snapshot taken now
+      * is stamped with. 0 when the state includes none.
+      */
     def lastDeliveredSeq: Long =
       lastSeq
 

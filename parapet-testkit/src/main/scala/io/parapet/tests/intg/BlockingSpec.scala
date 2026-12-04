@@ -89,7 +89,7 @@ abstract class BlockingSpec[F[_]] extends AnyFunSuite with IntegrationSpec[F] {
     eventStore.get(process.ref) shouldBe Seq(Stop)
   }
 
-  test("blocking failure is reported and does not wedge the process") {
+  test("an offload failure is only logged, and does not wedge the process") {
     val eventStore = new EventStore[F, Event]
 
     case object ServerError extends RuntimeException("error")
@@ -116,24 +116,17 @@ abstract class BlockingSpec[F[_]] extends AnyFunSuite with IntegrationSpec[F] {
       .ref(clientRef)
       .build
 
-    // Trigger is a notification, so the offloaded failure surfaces as a dead letter.
+    // The failure is not sent to the server's error handling, so nothing reaches the dead letters.
     val deadLetter = new DeadLetterProcess[F] {
       def handle: Receive = { case d: DeadLetter =>
         eval(eventStore.add(ref, d))
       }
     }
 
-    unsafeRun(eventStore.await(2, createApp(ct.pure(Seq(client, server)), Some(ct.pure(deadLetter))).run))
+    unsafeRun(eventStore.await(1, createApp(ct.pure(Seq(client, server)), Some(ct.pure(deadLetter))).run))
 
     eventStore.get(server.ref) shouldBe Seq(Ping)
-    eventStore.get(deadLetter.ref).headOption.value should matchPattern {
-      case DeadLetter(
-            client.`ref`,
-            Trigger,
-            server.`ref`,
-            EventHandlingException(_, ServerError)
-          ) =>
-    }
+    eventStore.get(deadLetter.ref) shouldBe empty
   }
 
 }

@@ -40,7 +40,7 @@ final class DuplexProcess[F[_]](
 
   override def handle: Receive = {
     case Start =>
-      fork(receiveLoop).void
+      background(receiveLoop).void
 
     case Request(data) =>
       dsl.unsafe.withSender { sender =>

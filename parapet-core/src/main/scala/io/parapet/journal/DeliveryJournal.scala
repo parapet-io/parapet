@@ -6,7 +6,7 @@ import io.parapet.effect.Effect
 /** Records deliveries to a [[JournalStore]], assigning each a global delivery `seq`.
   *
   * Admission is totally ordered: `seq` is assigned in the same step that admits the delivery, so admission order equals
-  * `seq` order. Calls to [[advanceSequence]] may leave gaps between recorded positions.
+  * `seq` order.
   *
   * In [[Recorder.WriteMode.Buffered]] mode, [[admit]] returns after admission. In [[Recorder.WriteMode.WriteAhead]]
   * mode, it waits for its delivery and all earlier admissions to be stored. A write failure is terminal and causes
@@ -24,7 +24,12 @@ final class DeliveryJournal[F[_]] private (
 
   private val recorder = Recorder[F, JournalDraft](
     new DeliverySink[F](store),
-    Recorder.Config(startId = startSeq, batchSize = config.batchSize, writeMode = config.writeMode)
+    Recorder.Config(
+      startId = startSeq,
+      batchSize = config.batchSize,
+      writeMode = config.writeMode,
+      flushInterval = config.flushInterval
+    )
   )
 
   /** Establishes the delivery's global position and admits it under the configured write mode.
@@ -34,11 +39,8 @@ final class DeliveryJournal[F[_]] private (
     */
   private[parapet] def admit(draft: JournalDraft): F[Long] = recorder.admit(draft)
 
-  /** Publishes admitted deliveries until [[close]] is called. The runtime supervises this effect. */
-  private[parapet] def runWriter: F[Unit] = recorder.runWriter
-
-  /** Assigns and returns the next delivery sequence without admitting a delivery. */
-  def advanceSequence(): F[Long] = recorder.advanceId()
+  /** Starts the recorder, which publishes admitted deliveries until [[close]]. A journal is started once. */
+  private[parapet] def start: F[Unit] = recorder.start
 
   /** Publishes all deliveries admitted before this call returns. */
   def flush(): F[Unit] = recorder.flush()

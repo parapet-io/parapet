@@ -4,9 +4,10 @@ import io.parapet.Event.{Initialize, Registered, Restored}
 import io.parapet.effect.Effect
 import io.parapet.effect.Monad.*
 import io.parapet.effect.Outcome
+import io.parapet.journal.effect.EffectKey
 import io.parapet.journal.{JournalEntry, RegisteredEventCodec}
 import io.parapet.runtime.DslInterpreter.Interpreter
-import io.parapet.runtime.{Context, Envelope, Scope}
+import io.parapet.runtime.Scope
 import io.parapet.snapshot.{Snapshot, Snapshotable}
 import io.parapet.{Event, Process, ProcessRef}
 import org.slf4j.LoggerFactory
@@ -23,13 +24,19 @@ final class Recovery[F[_]](context: Context[F], interpreter: Interpreter[F])(usi
   // tracks seq per process
   private val processSeqTracker = scala.collection.mutable.Map.empty[ProcessRef.Unknown, Long]
 
-  /** Advances the delivery-sequence and envelope-id counters past what the journal already holds. */
+  // Per process, the journal entries replay skipped because the restored snapshot already covers them.
+  private val skippedEntries = scala.collection.mutable.Map.empty[ProcessRef.Unknown, Long]
+
+  /** Advances the delivery-sequence and envelope-id counters past what the journals already hold. An effect log can
+    * hold a `seq` above every delivery, an orphan whose delivery was lost, and a new delivery must not get it again.
+    */
   def seedSequencers(): F[Unit] =
     for
-      maxSeq <- context.journalMaxSeq
-      maxId  <- context.journalMaxEnvelopeId
-      _      <- effect.delay {
-        maxSeq.foreach(context.continueSeqAfter)
+      deliveriesMax <- context.journalMaxSeq
+      effectsMax    <- context.effectsMaxSeq
+      maxId         <- context.journalMaxEnvelopeId
+      _             <- effect.delay {
+        (deliveriesMax ++ effectsMax).maxOption.foreach(context.continueSeqAfter)
         maxId.foreach(Envelope.continueIdAfter)
       }
     yield ()
@@ -69,9 +76,12 @@ final class Recovery[F[_]](context: Context[F], interpreter: Interpreter[F])(usi
           case Some(restored) =>
             effect
               .delay {
-                // in case if journal is not enabled, we need to update seq from snap
+                // New deliveries are numbered after the entries the snapshot covers.
                 context.continueSeqAfter(restored.metadata.seq)
-                context.getProcessState(ref).foreach(s => updateProcessSeq(ref, restored.metadata.seq))
+                context.getProcessState(ref).foreach { s =>
+                  updateProcessSeq(ref, restored.metadata.seq)
+                  s.checkpoints.initLastSeq(restored.metadata.seq)
+                }
               }
               .map(_ => true)
           case None => effect.pure(false)
@@ -105,7 +115,13 @@ final class Recovery[F[_]](context: Context[F], interpreter: Interpreter[F])(usi
           case false => effect.pure(())
           case true  =>
             runHandler(
-              state.process(event).foldMap(interpreter.interpret(ProcessRef.SystemRef, state, Scope.empty)).void
+              state
+                .process(event)
+                .foldMap(
+                  interpreter
+                    .interpret(ProcessRef.SystemRef, state, Scope.empty, Recording.Off)
+                )
+                .void
             )
         }
 
@@ -114,7 +130,7 @@ final class Recovery[F[_]](context: Context[F], interpreter: Interpreter[F])(usi
   private def replay(): F[Unit] =
     context.readJournal(0L).flatMap { entries =>
       entries.foldLeft(effect.pure(()))((acc, entry) => acc >> replay(entry))
-    }
+    } >> effect.delay(logSkippedEntries())
 
   private def replay(entry: JournalEntry): F[Unit] =
     context.getProcessState(entry.receiver) match
@@ -127,7 +143,7 @@ final class Recovery[F[_]](context: Context[F], interpreter: Interpreter[F])(usi
       case Some(state) =>
         if entry.seq > processSeq(state.process.ref)
         then replayDeliver(entry)
-        else effect.delay(logger.warn(s"replay entry.seq=${entry.seq} <= process.seq${processSeq(state.process.ref)}"))
+        else effect.delay(skippedEntries.updateWith(state.process.ref)(count => Some(count.getOrElse(0L) + 1)))
       case None =>
         effect.raiseError(
           new IllegalStateException(s"replay: no process for receiver ${entry.receiver} at seq ${entry.seq}")
@@ -158,14 +174,23 @@ final class Recovery[F[_]](context: Context[F], interpreter: Interpreter[F])(usi
               codec.decode(entry.event) match
                 case Failure(error) => effect.raiseError(error)
                 case Success(event) =>
-                  val scope = Scope.empty.put(Scope.Cause, entry.id)
-                  runHandler(state.process(event).foldMap(interpreter.interpret(entry.sender, state, scope)).void)
+                  val scope     = Scope.empty.put(Scope.Cause, entry.id)
+                  val recording = Recording.Branch(EffectKey(entry.seq, Nil))
+                  runHandler(
+                    state.process(event).foldMap(interpreter.interpret(entry.sender, state, scope, recording)).void
+                  ) >> effect.delay(state.checkpoints.onDelivered(entry.seq))
 
   private def runHandler(program: => F[Unit]): F[Unit] =
     Effect.observeOutcome(effect.suspend(program)).flatMap {
       case Outcome.Succeeded(()) => effect.pure(())
       case Outcome.Failed(error) => effect.raiseError(error)
       case Outcome.Canceled()    => effect.pure(())
+    }
+
+  /** One line per process: the journal is not truncated after a snapshot, so skipped entries are expected. */
+  private def logSkippedEntries(): Unit =
+    skippedEntries.foreach { (ref, count) =>
+      logger.info(s"replay skipped $count journal entries of $ref, covered by its snapshot at seq ${processSeq(ref)}")
     }
 
   private def processSeq(ref: ProcessRef.Unknown): Long = processSeqTracker.getOrElse(ref, 0L)

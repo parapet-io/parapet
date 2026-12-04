@@ -48,7 +48,7 @@ final case class TimerThreadPoolConfig(threads: Int, threadNamePrefix: String):
 final case class ParIORuntimeConfig(
     scheduler: ElasticPoolConfig,
     parallel: FixedPoolConfig,
-    async: FixedPoolConfig,
+    async: ElasticPoolConfig,
     observer: ElasticPoolConfig,
     blocking: ElasticPoolConfig,
     race: ElasticPoolConfig,
@@ -68,7 +68,12 @@ object ParIORuntimeConfig:
         threadNamePrefix = "parapet-scheduler"
       ),
       parallel = FixedPoolConfig(DefaultParallelism, "parapet-parallel"),
-      async = FixedPoolConfig(DefaultParallelism, "parapet-async"),
+      async = ElasticPoolConfig(
+        coreSize = DefaultParallelism,
+        maxSize = Int.MaxValue,
+        keepAlive = 60.seconds,
+        threadNamePrefix = "parapet-async"
+      ),
       observer = ElasticPoolConfig(
         coreSize = 0,
         maxSize = Int.MaxValue,
@@ -176,11 +181,13 @@ final class ParIORuntime(val config: ParIORuntimeConfig) extends AutoCloseable:
   //   - `Pools.scheduled` is for timer wake-ups only.
   private val schedulerPool = Pools.elastic(config.scheduler)
   private val parallelPool  = Pools.fixed(config.parallel)
-  private val asyncPool     = Pools.fixed(config.async)
-  private val observerPool  = Pools.elastic(config.observer)
-  private val blockingPool  = Pools.elastic(config.blocking)
-  private val racePool      = Pools.elastic(config.race)
-  private val timer         = Pools.scheduled(config.timer)
+  // A fiber holds its thread while it waits (join, sleep, a blocking step), so fibers that wait on each other would
+  // deadlock a fixed pool once every thread is waiting.
+  private val asyncPool    = Pools.elastic(config.async)
+  private val observerPool = Pools.elastic(config.observer)
+  private val blockingPool = Pools.elastic(config.blocking)
+  private val racePool     = Pools.elastic(config.race)
+  private val timer        = Pools.scheduled(config.timer)
 
   /** [[Effect]] instance backed by this runtime */
   given effect: Effect[ParIO] with

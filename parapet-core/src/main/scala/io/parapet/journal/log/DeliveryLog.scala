@@ -73,7 +73,8 @@ class DeliveryLog(config: Config, highWaterStore: HighWaterStore, clock: Clock =
 
   override protected def currentCodec: LogCodec[JournalEntry, Header, Footer] = Codecs
 
-  override protected def fileName(state: State): String = s"${state.minSeq}-${state.maxSeq}"
+  /** Sequences increase across segments, so the range alone is unique and the segment ID is not needed. */
+  override protected def fileName(segmentId: Long, state: State): String = s"${state.minSeq}-${state.maxSeq}"
 
 }
 

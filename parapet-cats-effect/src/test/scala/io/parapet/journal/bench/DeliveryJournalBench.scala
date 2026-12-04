@@ -177,7 +177,7 @@ object DeliveryJournalBench:
       store,
       JournalConfig(batchSize = cfg.batchSize, writeMode = cfg.writeMode, durability = cfg.durability)
     )
-    effectInstance.start(journal.runWriter).map(writer => new JournalAdmitter(journal, writer))
+    effectInstance.start(journal.start).map(writer => new JournalAdmitter(journal, writer))
 
   private def admitLoop(fixture: Fixture, index: Int, count: Int, out: Array[Long]): IO[Unit] =
     val base = index * count

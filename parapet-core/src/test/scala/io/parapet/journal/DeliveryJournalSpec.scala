@@ -7,9 +7,8 @@ import org.scalatest.matchers.should.Matchers.*
 
 import java.nio.file.{Files, Path}
 import java.util.concurrent.TimeUnit
-import java.util.concurrent.atomic.AtomicReference
+import scala.concurrent.duration.*
 import scala.jdk.CollectionConverters.*
-import scala.util.Try
 
 /** The delivery journal on a [[JournalStoreLocal]]: what reaches the files, and when. */
 class DeliveryJournalSpec extends AnyFunSuite:
@@ -24,23 +23,31 @@ class DeliveryJournalSpec extends AnyFunSuite:
     try listing.iterator().asScala.map(_.getFileName.toString).toVector.sorted
     finally listing.close()
 
-  /** Opens `store`, as the runtime does, and runs `use` on a journal whose writer runs on a thread of its own. Then
-    * closes the journal and checks that the writer ended without a failure.
+  /** Opens `store`, as the runtime does, and runs `use` on a started journal. Then closes the journal, which fails if
+    * its writer did. TestIO runs a started fiber on the calling thread, so the writer gets a thread of its own, and
+    * `use` begins once the writer waits for work: close requires a started journal.
     */
-  private def recording(store: JournalStore[TestIO])(use: DeliveryJournal[TestIO] => Unit): Unit =
+  private def recording(store: JournalStore[TestIO], config: JournalConfig = JournalConfig(batchSize = 4))(
+      use: DeliveryJournal[TestIO] => Unit
+  ): Unit =
     store.open().unsafeRun()
-    val journal = DeliveryJournal.fresh(store, JournalConfig(batchSize = 4))
-    val outcome = new AtomicReference[Try[Unit]]()
-    val writer  = new Thread(() => outcome.set(Try(journal.runWriter.unsafeRun())), "delivery-journal-writer")
+    val journal = DeliveryJournal.fresh(store, config)
+    val writer  = new Thread(() => journal.start.unsafeRun(), "delivery-journal-writer")
     writer.start()
     try
+      awaitWaiting(writer)
       use(journal)
       journal.close().unsafeRun()
     finally
       writer.join(TimeUnit.SECONDS.toMillis(5L))
       if writer.isAlive then writer.interrupt()
     writer.isAlive shouldBe false
-    outcome.get().get
+
+  private def awaitWaiting(thread: Thread): Unit =
+    val waiting  = Set(Thread.State.WAITING, Thread.State.TIMED_WAITING)
+    val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5L)
+    while !waiting.contains(thread.getState) && System.nanoTime() < deadline do Thread.sleep(1L)
+    withClue("the journal writer did not start: ")(waiting should contain(thread.getState))
 
   test("close publishes the admitted deliveries, then closes the store, which records a clean stop") {
     val dir = Files.createTempDirectory("delivery-journal-spec")
@@ -58,11 +65,27 @@ class DeliveryJournalSpec extends AnyFunSuite:
     reopened.close().unsafeRun()
   }
 
+  test("the default flush interval is one second") {
+    JournalConfig.default.flushInterval shouldBe Some(1.second)
+  }
+
+  test("with a flush interval, a buffered delivery reaches the store while the journal stays open") {
+    val dir   = Files.createTempDirectory("delivery-journal-spec")
+    val store = new JournalStoreLocal[TestIO](JournalStoreLocal.Config(dir))
+    recording(store, JournalConfig(batchSize = 4, flushInterval = Some(20.millis))) { journal =>
+      journal.admit(draft(1L)).unsafeRun() shouldBe 1L
+      val deadline = System.nanoTime() + 5.seconds.toNanos
+      while store.maxSeq.unsafeRun().isEmpty && System.nanoTime() < deadline do Thread.sleep(1L)
+      store.read(0L).unsafeRun().map(_.seq) shouldBe Vector(1L)
+    }
+  }
+
   test("truncate publishes the buffered tail before deleting the sealed segments it covers") {
     val dir = Files.createTempDirectory("delivery-journal-spec")
     // With a limit of one byte every entry seals the one before it, and truncate deletes sealed segments only.
     val store = new JournalStoreLocal[TestIO](JournalStoreLocal.Config(dir, maxSegmentBytes = 1L))
-    recording(store) { journal =>
+    // Without an interval, the tail stays buffered until truncate flushes it.
+    recording(store, JournalConfig(batchSize = 4, flushInterval = None)) { journal =>
       journal.admit(draft(1L)).unsafeRun() shouldBe 1L
       journal.admit(draft(2L)).unsafeRun() shouldBe 2L
       store.read(0L).unsafeRun() shouldBe empty

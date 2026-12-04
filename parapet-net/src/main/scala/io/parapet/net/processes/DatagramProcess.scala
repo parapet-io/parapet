@@ -39,7 +39,7 @@ final class DatagramProcess[F[_]](
 
   override def handle: Receive = {
     case Start =>
-      fork(receiveLoop).void
+      background(receiveLoop).void
 
     case Publish(data) =>
       suspend(transport.publish(Datagram(data))).flatMap {

@@ -151,7 +151,7 @@ trait Process[F[_], In <: Event](using codecAvailability: CodecAvailability[In])
     ): DslF[F, Try[Res]] =
       dsl.flow {
         if context.journalEnabled && self.isInstanceOf[Replayable] then
-          dsl.raiseError(exceptions.RecoveryContractViolation(ref, "ask"))
+          dsl.raiseError(exceptions.RecoveryContractViolation(ref, "ask is not supported in a replayable process"))
         else
           // A per-ask child: the ref is derived from a counter rather than a UUID so that a replayed handler
           // registers the same ref the journal recorded for it.

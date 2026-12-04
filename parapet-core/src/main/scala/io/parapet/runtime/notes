@@ -1,0 +1,14 @@
+Bugs fixed:
+
+stopProcess stopped nothing. In Scheduler.scala, the line stopChildProcesses >> fibers.cancelAll >> background.cancelAndClear had lost its trailing >>, so it was discarded and never ran. Child processes weren't stopped, and forks and background jobs weren't cancelled.
+A fork cancelled before it started hung its delivery. The done finalizer never ran, so the process never took another event. The tracker now waits on each fiber's join, which returns even in that case. The Deferred and OffloadHandle are gone.
+Nested forks weren't waited for. waitForCompletion read the list once, and clear then dropped forks added later. It now keeps waiting until no new fibers appear.
+At replay, background returned () cast to Cancellable, so calling cancel on it threw. It now returns a handle whose cancel does nothing.
+A background job that ended before add stayed in the map forever. The job now waits until it's tracked before it starts, and the handle's cancel also removes it, covering a cancel that lands before the job starts.
+A cancel landing between start and add left an untracked fiber. This was the old offload fixme, and forks had it too. Starting and tracking now run as one uncancellable step.
+Leftover println calls in BackgroundTracker and the interpreter are removed.
+
+
+Offload failures are now only logged, as you suggested. They're no longer passed to the scheduler, so nothing reaches the process's error handling. I rewrote the BlockingSpec test that expected a dead letter: it now checks that the process carries on and the dead letters stay empty.
+Background job failures are logged too.
+The tracker now holds the raw fiber, not the recording wrapper. Waiting for a fork, or cancelling it on stop, therefore records nothing; a fork nobody joins still records only its leaves. startRecordedFork became recordedFork, which wraps a fiber that's already running.

@@ -84,10 +84,8 @@ class DeliveryJournalIntgSpec extends AnyFunSuite:
 
   final private case class Running[A](thread: Thread, result: AtomicReference[Try[A]])
 
-  final private case class ActiveJournal(
-      journal: DeliveryJournal[ParIO],
-      writer: Running[Unit]
-  )
+  /** A started journal. Its writer is its own and ends when the journal closes. */
+  final private case class ActiveJournal(journal: DeliveryJournal[ParIO])
 
   private def startThread[A](name: String)(body: => A): Running[A] =
     val result = new AtomicReference[Try[A]]()
@@ -96,7 +94,8 @@ class DeliveryJournalIntgSpec extends AnyFunSuite:
     Running(thread, result)
 
   private def startJournal(journal: DeliveryJournal[ParIO]): ActiveJournal =
-    ActiveJournal(journal, startThread("delivery-journal-writer")(journal.runWriter.run()))
+    journal.start.run()
+    ActiveJournal(journal)
 
   /** Opens `store`, as the runtime does, and starts a journal on it. */
   private def fresh(
@@ -143,12 +142,13 @@ class DeliveryJournalIntgSpec extends AnyFunSuite:
     threads.filter(_.isAlive).foreach(_.interrupt())
     threads.foreach(_.join(1000L))
 
+  /** Ends the writer of a journal the test did not close. A failed journal's close raises, and its writer has ended. */
   private def stop(active: ActiveJournal): Unit =
-    stopThreads(Vector(active.writer.thread))
+    Try(active.journal.close().run())
+    ()
 
   private def close(active: ActiveJournal): Unit =
     active.journal.close().run()
-    awaitOne(active.writer, "delivery journal writer").get
 
   private def failureOf[A](result: Try[A]): Throwable = result match
     case Failure(error) => error
@@ -222,8 +222,9 @@ class DeliveryJournalIntgSpec extends AnyFunSuite:
     def closeCount: Int = closes.get()
 
   test("buffered mode may return before a partial batch is durable") {
-    val store  = new ControlledStore(gateFirst = false)
-    val active = fresh(store, JournalConfig.default.copy(batchSize = 4))
+    val store = new ControlledStore(gateFirst = false)
+    // Without an interval, the partial batch stays buffered until flush.
+    val active = fresh(store, JournalConfig.default.copy(batchSize = 4, flushInterval = None))
 
     try
       active.journal.admit(draft(1L)).run() shouldBe 1L
@@ -275,7 +276,8 @@ class DeliveryJournalIntgSpec extends AnyFunSuite:
       io.parapet.ParConfig.default,
       io.parapet.runtime.EventTransformers.empty,
       None,
-      Some(active.journal)
+      Some(active.journal),
+      None
     )
     val calls = new AtomicInteger(0)
     val boom  = new IllegalArgumentException("cannot encode")
@@ -336,8 +338,9 @@ class DeliveryJournalIntgSpec extends AnyFunSuite:
   test("truncate publishes the buffered tail before discarding covered segments") {
     val dir = Files.createTempDirectory("recorder-truncate")
     // With a limit of one byte every entry seals the one before it, and truncate deletes sealed segments only.
-    val store  = new JournalStoreLocal[ParIO](JournalStoreLocal.Config(dir, maxSegmentBytes = 1L))
-    val active = fresh(store, JournalConfig(batchSize = 4))
+    val store = new JournalStoreLocal[ParIO](JournalStoreLocal.Config(dir, maxSegmentBytes = 1L))
+    // Without an interval, the tail stays buffered until truncate flushes it.
+    val active = fresh(store, JournalConfig(batchSize = 4, flushInterval = None))
 
     try
       active.journal.admit(draft(1L)).run() shouldBe 1L
@@ -355,9 +358,10 @@ class DeliveryJournalIntgSpec extends AnyFunSuite:
   }
 
   test("truncate does not reach the store when flushing the buffered tail fails") {
-    val boom       = new RuntimeException("disk full")
-    val store      = new ControlledStore(firstResult = Left(boom))
-    val active     = fresh(store, JournalConfig(batchSize = 4))
+    val boom  = new RuntimeException("disk full")
+    val store = new ControlledStore(firstResult = Left(boom))
+    // Without an interval, the first append the store sees is the one truncate's flush requests.
+    val active     = fresh(store, JournalConfig(batchSize = 4, flushInterval = None))
     var truncation = Option.empty[Running[Unit]]
 
     try
@@ -368,11 +372,9 @@ class DeliveryJournalIntgSpec extends AnyFunSuite:
 
       store.release()
       (failureOf(awaitOne(running, "truncate after failed flush")) eq boom) shouldBe true
-      (failureOf(awaitOne(active.writer, "delivery journal writer")) eq boom) shouldBe true
       store.truncateCount shouldBe 0
 
       assertSameFailure(boom)(active.journal.admit(draft(2L)).run())
-      assertSameFailure(boom)(active.journal.advanceSequence().run())
       assertSameFailure(boom)(active.journal.flush().run())
       assertSameFailure(boom)(active.journal.close().run())
       // A journal whose recorder failed leaves the store open, so the stop is not recorded as clean.
@@ -418,28 +420,14 @@ class DeliveryJournalIntgSpec extends AnyFunSuite:
       stop(active)
   }
 
-  test("sequence-only admissions create gaps without changing publication order") {
-    val store  = new ControlledStore(gateFirst = false)
-    val active = fresh(store, JournalConfig(batchSize = 2))
-
-    try
-      active.journal.admit(draft(1L)).run() shouldBe 1L
-      active.journal.advanceSequence().run() shouldBe 2L
-      active.journal.admit(draft(2L)).run() shouldBe 3L
-      close(active)
-
-      store.appendAttempts.map(_.map(_.seq)) shouldBe Vector(Vector(1L, 3L))
-    finally stop(active)
-  }
-
   test("sequence exhaustion rejects overflow without losing the final valid position") {
-    val store  = new ControlledStore(gateFirst = false)
-    val active = resume(store, Long.MaxValue - 1L, JournalConfig(batchSize = 4))
+    val store = new ControlledStore(gateFirst = false)
+    // Without an interval, the final position stays buffered until flush.
+    val active = resume(store, Long.MaxValue - 1L, JournalConfig(batchSize = 4, flushInterval = None))
 
     try
       active.journal.admit(draft(1L)).run() shouldBe Long.MaxValue
       an[IllegalStateException] should be thrownBy active.journal.admit(draft(2L)).run()
-      an[IllegalStateException] should be thrownBy active.journal.advanceSequence().run()
       store.appendAttempts shouldBe empty
 
       active.journal.flush().run()

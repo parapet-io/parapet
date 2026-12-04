@@ -166,15 +166,16 @@ trait ParApp[F[_]] extends FlowSyntax[F]:
       scheduler <- Scheduler(config.schedulerConfig, context, interp)
       application =
         for
+          // The journals start first: the guarantee below closes them however the application ends, and only a
+          // started journal can close.
+          _                 <- context.deliveryJournal.map(_.start).getOrElse(effect.pure(()))
+          _                 <- context.effectJournal.map(_.start).getOrElse(effect.pure(()))
           _                 <- context.bind(scheduler)
           deadLetterProcess <- deadLetter
           _                 <- context.boot(ps.toList :+ deadLetterProcess, interp)
           _                 <- scheduler.start
         yield ()
-      supervisedApplication = context.deliveryJournal match
-        case None          => application
-        case Some(journal) => parallel.par(Seq(application, journal.runWriter))
-      _ <- supervisedApplication
+      _ <- effect.guarantee(application)(context.stopJournal)
     yield ()
 
   /** Standard JVM entry point; runs [[run]] under [[unsafeRun]]. Subclasses normally do not need to override this.

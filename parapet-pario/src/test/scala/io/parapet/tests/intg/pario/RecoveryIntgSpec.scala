@@ -267,6 +267,52 @@ class RecoveryIntgSpec extends AnyFunSuite with BasicParIOSpec:
     store2.get(ref) shouldBe Seq(StartedWith(6L)) // went live with the full, correct state
   }
 
+  test("a snapshot taken after a restart covers the restored snapshot's entries") {
+    val dir    = Files.createTempDirectory("recovery-restored-boundary")
+    val ref    = ProcessRef[Event]("restored-boundary-counter")
+    val config = ParConfig.default.copy(
+      journal = JournalConfig(enabled = true, dataDir = dir.resolve("journal").toString, batchSize = 1),
+      snapshot = SnapshotConfig(enabled = true, dataDir = dir.resolve("snapshots").toString, maxEventsPerSnapshot = 1)
+    )
+
+    // Run 1: three Adds, each snapshotted.
+    val store1 = new EventStore[ParIO, Event]
+    val driver = onStart((1 to 3).map(i => Add(i) ~> ref).reduce(_ ++ _))
+    unsafeRun(store1.await(3, createApp(ct.pure(Seq(new SnapCounter(ref, store1), driver)), config0 = config).run))
+
+    // Runs 2 and 3 restore, and Start, which is not journaled, is snapshotted. That snapshot must still cover the
+    // three Adds, or run 3 folds them again on top of the state that holds them.
+    restartTwice(ref, config) shouldBe (6L, 6L)
+  }
+
+  test("a snapshot taken after a restart covers the entries replayed on top of the restored state") {
+    val dir     = Files.createTempDirectory("recovery-replayed-boundary")
+    val ref     = ProcessRef[Event]("replayed-boundary-counter")
+    val journal = ParConfig.default.copy(
+      journal = JournalConfig(enabled = true, dataDir = dir.resolve("journal").toString, batchSize = 1)
+    )
+
+    // Run 1: three Adds, journaled but not snapshotted.
+    val store1 = new EventStore[ParIO, Event]
+    val driver = onStart((1 to 3).map(i => Add(i) ~> ref).reduce(_ ++ _))
+    unsafeRun(store1.await(3, createApp(ct.pure(Seq(new SnapCounter(ref, store1), driver)), config0 = journal).run))
+
+    // Runs 2 and 3 turn snapshots on. Run 2 has nothing to restore and replays the three Adds; its snapshot must
+    // cover them, or run 3 folds them again on top of the state that holds them.
+    val snapshots =
+      SnapshotConfig(enabled = true, dataDir = dir.resolve("snapshots").toString, maxEventsPerSnapshot = 1)
+    restartTwice(ref, journal.copy(snapshot = snapshots)) shouldBe (6L, 6L)
+  }
+
+  /** Restarts a counter twice over the data of an earlier run, and returns the count each restart went live with. */
+  private def restartTwice(ref: ProcessRef[Event], config: ParConfig): (Long, Long) =
+    def restart(): Long =
+      val store   = new EventStore[ParIO, Event]
+      val counter = new SnapCounter(ref, store, recordAcked = false, recordStart = true)
+      unsafeRun(store.await(1, createApp(ct.pure(Seq(counter, onStart(unit))), config0 = config).run))
+      counter.count
+    (restart(), restart())
+
   test("replay does not append new entries to the journal") {
     val dir    = Files.createTempDirectory("recovery-no-append")
     val ref    = ProcessRef[Event]("no-append-counter")
@@ -292,6 +338,42 @@ class RecoveryIntgSpec extends AnyFunSuite with BasicParIOSpec:
 
     counter2.count shouldBe 6L
     after shouldBe before // replay recorded nothing new
+  }
+
+  test("a replayed delivery does not start its background job, and the job's handle does nothing") {
+    val dir    = Files.createTempDirectory("recovery-background")
+    val ref    = ProcessRef[Event]("rec-background")
+    val config = ParConfig.default.copy(journal = JournalConfig(enabled = true, dataDir = dir.toString, batchSize = 1))
+
+    // Starts a job on each Add and cancels it at once; the job counts its runs.
+    def starter(store: EventStore[ParIO, Event], runs: AtomicInteger): Process[ParIO, Add] =
+      new Process[ParIO, Add] with Replayable:
+        override val ref: ProcessRef[Event] = ProcessRef[Event]("rec-background")
+        def handle: Receive                 =
+          case Start  => eval(store.add(ref, StartedWith(0L)))
+          case Add(n) =>
+            for
+              job <- background(eval(runs.incrementAndGet()).void)
+              _   <- job.cancel
+              _   <- eval(store.add(ref, Acked(n.toLong)))
+            yield ()
+
+    // Run 1: one Add delivery is recorded.
+    val store1 = new EventStore[ParIO, Event]
+    unsafeRun(
+      store1.await(
+        2,
+        createApp(ct.pure(Seq(starter(store1, AtomicInteger()), onStart(Add(1) ~> ref))), config0 = config).run
+      )
+    )
+
+    // Run 2: the Add is replayed; its handler runs again, but the job does not, and cancelling it is a no-op.
+    val store2 = new EventStore[ParIO, Event]
+    val runs2  = AtomicInteger()
+    unsafeRun(store2.await(2, createApp(ct.pure(Seq(starter(store2, runs2), onStart(unit))), config0 = config).run))
+
+    store2.get(ref) shouldBe Seq(Acked(1L), StartedWith(0L))
+    runs2.get shouldBe 0
   }
 
   test("a replayed sender does not re-emit its downstream sends") {

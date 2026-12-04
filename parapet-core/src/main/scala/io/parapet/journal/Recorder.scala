@@ -2,15 +2,16 @@ package io.parapet.journal
 
 import io.parapet.effect.Monad.*
 import io.parapet.effect.{Deferred, Effect}
+import io.parapet.journal.Recorder.*
 
-import java.util.concurrent.LinkedBlockingQueue
+import java.util.concurrent.{LinkedBlockingQueue, TimeUnit}
+import scala.annotation.tailrec
+import scala.concurrent.duration.{Duration, FiniteDuration}
 
-import Recorder.*
-
-/** Assigns monotonically increasing identifiers and publishes admitted values through a dedicated writer.
+/** Assigns monotonically increasing identifiers and publishes admitted values through a writer of its own.
   *
-  * [[runWriter]] must be supervised alongside every operation on this recorder. A sink failure fails the writer, every
-  * operation waiting for durability, and all subsequent recorder operations.
+  * [[start]] starts the writer and [[close]] stops it, each once. A sink failure fails the writer, every operation
+  * waiting for durability, and all subsequent recorder operations.
   */
 final class Recorder[F[_], A] private (
     sink: Sink[F, A],
@@ -38,6 +39,7 @@ final class Recorder[F[_], A] private (
     final case class Failed(error: Throwable)  extends Phase
 
   private val closedError = new IllegalStateException("recorder is closed")
+  private val notStarted  = new IllegalStateException("recorder is not started")
   private val idExhausted = new IllegalStateException("recorder identifier exhausted at Long.MaxValue")
 
   private val lock  = new Object
@@ -48,7 +50,21 @@ final class Recorder[F[_], A] private (
   private var active          = newBatch(new Array[Entry[A]](config.batchSize))
   private var tail: Batch     = null
   private var inFlight: Batch = null
-  private var writerClaimed   = false
+  private var started         = false
+
+  /** Starts the writer, which publishes requested batches until [[close]]. A recorder is started once.
+    *
+    * The writer waits for work and writes to the sink, so it runs on the blocking pool.
+    *
+    * A writer that fails, fails the recorder: every operation waiting for durability, and every later one, fails with
+    * its error.
+    */
+  def start: F[Unit] =
+    // Marking and starting are one step, so a recorder marked started always has a writer.
+    effect.uncancellable(_ =>
+      effect.delay(markStarted()) >>
+        effect.startBlocking(writerLoop().handleErrorWith(error => effect.delay(fail(error)).void)).void
+    )
 
   /** Assigns the next identifier and admits `data`. Identifier assignment and insertion are one atomic operation.
     *
@@ -83,24 +99,6 @@ final class Recorder[F[_], A] private (
       }
     }
 
-  /** Assigns and returns the next identifier without admitting a value.
-    *
-    * The assigned identifier remains consumed, so a subsequent admission receives a greater identifier.
-    */
-  def advanceId(): F[Long] =
-    effect.suspend {
-      lock.synchronized {
-        phase match
-          case Phase.Failed(error)             => effect.raiseError(error)
-          case Phase.Closing(_) | Phase.Closed => effect.raiseError(closedError)
-          case Phase.Open                      =>
-            if id == Long.MaxValue then effect.raiseError(idExhausted)
-            else
-              id += 1
-              effect.pure(id)
-      }
-    }
-
   /** Waits until every value admitted before this call is durable.
     *
     * Fails with the recorder's terminal error when publication has failed, and rejects calls after a successful close.
@@ -118,38 +116,27 @@ final class Recorder[F[_], A] private (
       }
     }
 
-  /** Rejects new admissions, drains every admitted value, and stops [[runWriter]].
+  /** Rejects new admissions, drains every admitted value, and stops the writer.
     *
-    * Concurrent calls share the same completion, and calls after a successful close are no-ops.
+    * Concurrent calls share the same completion, and calls after a successful close are no-ops. Fails on a recorder
+    * that was never started, which has no writer to drain it.
     */
   def close(): F[Unit] =
     effect.suspend {
       lock.synchronized {
-        phase match
-          case Phase.Failed(error) => effect.raiseError(error)
-          case Phase.Closing(done) => await(done)
-          case Phase.Closed        => effect.pure(())
-          case Phase.Open          =>
-            val done = Deferred.unsafe[F, Either[Throwable, Unit]]()
-            phase = Phase.Closing(done)
-            if active.size > 0 then requestWriteLocked(active)
-            queue.add(Stop)
-            await(done)
+        if !started then effect.raiseError(notStarted)
+        else
+          phase match
+            case Phase.Failed(error) => effect.raiseError(error)
+            case Phase.Closing(done) => await(done)
+            case Phase.Closed        => effect.pure(())
+            case Phase.Open          =>
+              val done = Deferred.unsafe[F, Either[Throwable, Unit]]()
+              phase = Phase.Closing(done)
+              if active.size > 0 then requestWriteLocked(active)
+              queue.add(Stop)
+              await(done)
       }
-    }
-
-  /** Publishes requested batches until [[close]] is called.
-    *
-    * Exactly one invocation is allowed. The caller owns and supervises this long-running effect.
-    */
-  def runWriter: F[Unit] =
-    effect.suspend {
-      claimWriter()
-      effect.guarantee(
-        writerLoop().handleErrorWith { error =>
-          effect.delay(fail(error)).flatMap(effectiveError => effect.raiseError(effectiveError))
-        }
-      )(effect.delay(settleWriterExit()))
     }
 
   /** Ensures that subsequently assigned identifiers are greater than `after`.
@@ -203,8 +190,8 @@ final class Recorder[F[_], A] private (
 
   /** Processes publication requests in FIFO order until a close request is reached.
     *
-    * A batch completion is signalled only after [[Sink.append]] succeeds. Any failure escapes to [[runWriter]], which
-    * transitions the recorder to its terminal failed state.
+    * A batch completion is signalled only after [[Sink.append]] succeeds. Any failure escapes to the handler in
+    * [[start]], which transitions the recorder to its terminal failed state.
     */
   private def writerLoop(): F[Unit] =
     effect.blocking(takeWork()).flatMap {
@@ -215,16 +202,24 @@ final class Recorder[F[_], A] private (
       case Stop => effect.delay(completeClose())
     }
 
-  /** Waits for the next writer command.
+  /** Waits for the next writer command. With a flush interval, the wait ends after the interval; the writer then
+    * requests the write of the active batch when it holds values, and waits again.
     *
     * A returned write request remains covered by terminal failure handling if the writer subsequently exits.
     */
+  @tailrec
   private def takeWork(): Work =
-    val work = queue.take()
+    val work = config.flushInterval match
+      case None           => queue.take()
+      case Some(interval) => queue.poll(interval.toNanos, TimeUnit.NANOSECONDS)
     work match
-      case Write(batch) => lock.synchronized { inFlight = batch }
-      case Stop         => ()
-    work
+      case null =>
+        lock.synchronized(if active.size > 0 then requestWriteLocked(active))
+        takeWork()
+      case Write(batch) =>
+        lock.synchronized { inFlight = batch }
+        work
+      case Stop => work
 
   /** Marks `batch` durable and releases every operation waiting for its publication. */
   private def completeWrite(batch: Batch): Unit =
@@ -250,28 +245,18 @@ final class Recorder[F[_], A] private (
           throw new IllegalStateException("writer received stop while recorder was open")
     }
 
-  /** Reserves the writer role for the current [[runWriter]] invocation.
+  /** Marks the recorder started.
     *
     * @throws IllegalStateException
-    *   if a writer has already been claimed or the recorder is closed.
+    *   if it was started already or is closed.
     */
-  private def claimWriter(): Unit =
+  private def markStarted(): Unit =
     lock.synchronized {
-      if writerClaimed then throw new IllegalStateException("recorder writer is already running or has terminated")
+      if started then throw new IllegalStateException("recorder is already started")
       phase match
         case Phase.Failed(error) => throw error
         case Phase.Closed        => throw closedError
-        case _                   => writerClaimed = true
-    }
-
-  /** Converts writer termination before an orderly close into a terminal recorder failure. */
-  private def settleWriterExit(): Unit =
-    lock.synchronized {
-      phase match
-        case Phase.Closed | Phase.Failed(_) => ()
-        case _                              =>
-          failLocked(new IllegalStateException("recorder writer stopped before close"))
-          ()
+        case _                   => started = true
     }
 
   /** Fails the recorder and returns the first error that made it terminal. */
@@ -347,17 +332,32 @@ object Recorder:
 
   /** Controls when [[Recorder.admit]] returns. */
   enum WriteMode:
-    /** `admit` returns once the value is admitted, possibly before it is durable. */
+    /** `admit` returns once the value is admitted, possibly before it is durable. The value's batch is written when it
+      * is full, flushed or closed, or once the writer has waited [[Config.flushInterval]] for work.
+      */
     case Buffered
 
     /** `admit` waits until the value and every earlier admission are durable. */
     case WriteAhead
 
-  /** Recorder identifier, buffering and write-mode configuration. */
-  final case class Config(startId: Long, batchSize: Int, writeMode: WriteMode)
+  /** Recorder identifier, buffering and write-mode configuration.
+    *
+    * With a `flushInterval`, a writer that has waited that long for work writes the active batch when it holds values,
+    * without waiting for it to fill. It matters only after the writer has been idle that long, so under load batches
+    * are still written when full. None: a batch is written only when it is full, flushed or closed.
+    */
+  final case class Config(
+      startId: Long,
+      batchSize: Int,
+      writeMode: WriteMode,
+      flushInterval: Option[FiniteDuration]
+  )
 
   /** Creates a recorder whose first assigned identifier is `config.startId + 1`. */
   def apply[F[_], A](sink: Sink[F, A], config: Config)(using Effect[F]): Recorder[F, A] =
     require(config.startId >= 0, s"recorder startId must be >= 0, got ${config.startId}")
     require(config.batchSize > 0, s"recorder batchSize must be > 0, got ${config.batchSize}")
+    config.flushInterval.foreach { interval =>
+      require(interval > Duration.Zero, s"recorder flushInterval must be > 0, got $interval")
+    }
     new Recorder[F, A](sink, config)

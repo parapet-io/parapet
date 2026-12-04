@@ -1,6 +1,7 @@
 package io.parapet
 
 import io.parapet.ProcessRef
+import io.parapet.journal.effect.FailureData
 
 /** Exceptions raised by the parapet runtime when routing or process lifecycle invariants are violated.
   *
@@ -35,11 +36,49 @@ package object exceptions {
   /** Raised when an event arrives at a process whose `handle` is not defined for it. */
   case class EventMatchException(message: String) extends RuntimeException(message)
 
-  /** Raised when a replayable process executes an operation whose outcome cannot be recovered. */
-  final case class RecoveryContractViolation(process: ProcessRef.Unknown, operation: String)
-      extends RuntimeException(
-        s"replayable process '$process' cannot execute $operation until that operation has journal support"
-      )
+  /** Raised when a replayable process runs an operation whose outcome cannot be recovered. It bypasses the process's
+    * error handling and stops the application.
+    *
+    * @param reason
+    *   why the outcome cannot be recovered.
+    * @param cause
+    *   the error that made it so, if any.
+    */
+  final case class RecoveryContractViolation(
+      process: ProcessRef.Unknown,
+      reason: String,
+      cause: Option[Throwable] = None
+  ) extends RuntimeException(s"replayable process '$process': $reason", cause.orNull)
+
+  /** A failure of a recorded effect, as the journal stores it: live and at replay the runtime raises this in place of
+    * the original exception, built from the same recorded data. Its cause, if any, is converted the same way.
+    *
+    * @param exceptionType
+    *   the class name of the original exception.
+    */
+  final class RecordedEffectException private[parapet] (
+      val exceptionType: String,
+      message: Option[String],
+      cause: Option[RecordedEffectException]
+  ) extends RuntimeException(message.orNull, cause.orNull):
+
+    /** The recorded frames are set after construction, so the stack of the code that builds it is not captured. */
+    override def fillInStackTrace(): Throwable = this
+
+    override def toString: String =
+      s"RecordedEffectException(${message.fold(exceptionType)(text => s"$exceptionType: $text")})"
+
+  object RecordedEffectException {
+
+    /** The exception of a recorded failure, with its recorded frames and converted causes. Live execution and replay
+      * both raise the exception this builds, so they raise the same one.
+      */
+    private[parapet] def toException(data: FailureData): RecordedEffectException = {
+      val exception = new RecordedEffectException(data.exceptionType, data.message, data.cause.map(toException))
+      exception.setStackTrace(data.stackTrace.toArray)
+      exception
+    }
+  }
 
   /** Raised when a process is used before its [[io.parapet.Process.init]] hook ran. */
   case class UninitializedProcessException(message: String) extends RuntimeException(message)

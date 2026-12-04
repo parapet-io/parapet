@@ -2,17 +2,17 @@ package io.parapet.dsl
 
 import io.parapet
 import io.parapet.annotations.developerApi
-import io.parapet.effect.Fiber
-import io.parapet.runtime.{DslInterpreter, Scope}
-import io.parapet.{Event, ProcessRef}
+import io.parapet.effect.{Cancellable, Fiber}
+import io.parapet.runtime.Scope
+import io.parapet.*
 
 import scala.concurrent.duration.FiniteDuration
 
 /** The parapet process DSL: an algebra of effectful operations a [[Process]] can perform.
   *
   * Programs are built as values of [[Dsl.DslF]] using the operators on [[Dsl.FlowOps]] (sending events, forking fibers,
-  * racing concurrent computations, etc.) and later interpreted by the runtime via [[DslInterpreter]] into the user's
-  * effect type `F[_]`.
+  * racing concurrent computations, etc.) and later interpreted by the runtime via [[io.parapet.runtime.DslInterpreter]]
+  * into the user's effect type `F[_]`.
   *
   * Encoding the DSL as a free monad over [[Dsl.FlowOp]] means programs are just data - inspectable, composable, and
   * decoupled from any particular effect runtime. The same program runs on any effect type that provides the core
@@ -29,8 +29,8 @@ object Dsl:
     */
   type DslF[F[_], A] = Free[[x] =>> Dsl[F, x], A]
 
-  /** Root of the algebra. Each `FlowOp` is an instruction the [[DslInterpreter]] knows how to run; user code does not
-    * normally pattern-match on these directly.
+  /** Root of the algebra. Each `FlowOp` is an instruction the [[io.parapet.runtime.DslInterpreter]] knows how to run;
+    * user code does not normally pattern-match on these directly.
     */
   sealed trait FlowOp[F[_], A]
 
@@ -53,6 +53,11 @@ object Dsl:
       receivers: Seq[ProcessRef.Unknown]
   ) extends FlowOp[F, Unit]
 
+  /** Runs `flow` without the effect journal, under [[io.parapet.runtime.Recording.Off]]: nothing inside it is recorded
+    * or read back, live or at replay.
+    */
+  final case class Unrecorded[F[_], G[_], A](flow: Free[G, A]) extends FlowOp[F, A]
+
   /** Re-emits `event` to `receivers` while preserving the original sender of the event currently being handled.
     */
   final case class Forward[F[_]](event: () => Event, receivers: Seq[ProcessRef.Unknown]) extends FlowOp[F, Unit]
@@ -67,19 +72,29 @@ object Dsl:
     */
   final case class WithSender[F[_], G[_], A](f: ProcessRef[Event] => Free[G, A]) extends FlowOp[F, A]
 
-  /** Forks `flow` as a [[Fiber]] that runs concurrently; the fiber handle is returned for later join/cancel.
+  /** Forks `flow` as a [[Fiber]] that runs concurrently; the fiber handle is returned for later join/cancel. The
+    * process takes its next event once the fork has ended. See [[FlowOps.fork]].
     */
-  final case class Fork[F[_], G[_], A](flow: Free[G, A]) extends FlowOp[F, Fiber[F, A]]
+  final case class Fork[F[_], G[_], A](flow: Free[G, A], codec: Option[parapet.Codec[A]]) extends FlowOp[F, Fiber[F, A]]
+
+  /** Starts `body` as a background job that outlives the current event. See [[FlowOps.background]]. */
+  final case class Background[F[_], G[_]](body: () => Free[G, Unit]) extends FlowOp[F, Cancellable[F]]
 
   /** Registers `child` as a sub-process of `parent`, integrating it into the supervision graph.
     */
   final case class Register[F[_]](parent: ProcessRef.Unknown, child: parapet.Process[F, ?]) extends FlowOp[F, Unit]
 
   /** Races `first` against `second` and returns whichever wins, cancelling the loser. */
-  final case class Race[F[_], G[_], A, B](first: Free[G, A], second: Free[G, B]) extends FlowOp[F, Either[A, B]]
+  final case class Race[F[_], G[_], A, B](
+      first: Free[G, A],
+      second: Free[G, B],
+      codec: Option[Codec[Either[A, B]]]
+  ) extends FlowOp[F, Either[A, B]]
 
-  /** Suspends a side-effecting computation in the underlying effect type `F`. */
-  final case class Suspend[F[_], G[_], A](thunk: () => F[A]) extends FlowOp[F, A]
+  /** Suspends a side-effecting computation in the underlying effect type `F`. In a replayable process with the journal
+    * on, its outcome is recorded, its value encoded with `codec`; without a codec it cannot be recorded.
+    */
+  final case class Suspend[F[_], G[_], A](thunk: () => F[A], codec: Option[parapet.Codec[A]]) extends FlowOp[F, A]
 
   /** Defers construction of a [[DslF]] sub-program until execution time. */
   final case class SuspendF[F[_], G[_], A](thunk: () => Free[G, A]) extends FlowOp[F, A]
@@ -87,14 +102,14 @@ object Dsl:
   /** Evaluates a pure but lazy `A`. */
   final case class Eval[F[_], G[_], A](thunk: () => A) extends FlowOp[F, A]
 
-  /** Starts `body` on a background effect fiber while keeping the current handler flow running.
+  /** Starts `body` on the blocking pool while keeping the current handler flow running.
     *
     * Semantics:
-    *   - `body` is started on a background effect fiber
+    *   - `body` is started on a blocking effect fiber
     *   - the current handler flow continues immediately
     *   - the process does not accept its next mailbox event until all offloaded work completes
     */
-  final case class Offload[F[_], G[_], A](body: () => Free[G, A]) extends FlowOp[F, Unit]
+  final case class Offload[F[_], G[_]](body: () => Free[G, Unit]) extends FlowOp[F, Unit]
 
   /** Aborts the program with `error`. */
   final case class RaiseError[F[_], A](error: Throwable) extends FlowOp[F, A]
@@ -211,6 +226,18 @@ object Dsl:
     def flow[A](value: => Free[C, A]): Free[C, A] =
       Free.inject[[x] =>> FlowOp[F, x], C, A](SuspendF[F, C, A](() => value))
 
+    /** Runs `value` without the effect journal: nothing inside it is recorded, and nothing is read back from the
+      * journal, live or at replay.
+      *
+      * Example:
+      *
+      * {{{
+      * unrecorded(suspend(fiber.cancel))
+      * }}}
+      */
+    def unrecorded[A](value: Free[C, A]): Free[C, A] =
+      Free.inject[[x] =>> FlowOp[F, x], C, A](Unrecorded[F, C, A](value))
+
     /** Lazily constructs and sends `event` to `receiver` (and any additional refs in `other`). The current process is
       * recorded as the sender.
       *
@@ -263,7 +290,8 @@ object Dsl:
     ): Free[C, Unit] =
       Free.inject[[x] =>> FlowOp[F, x], C, Unit](Forward[F](() => event, receiver +: other))
 
-    /** Runs the given `flows` in parallel and returns their [[Fiber]] handles for later `join` / `cancel`.
+    /** Runs the given `flows` in parallel and returns their [[Fiber]] handles for later `join` / `cancel`. Each flow is
+      * a [[fork]], so the process takes its next event once they have all ended.
       *
       * Example:
       *
@@ -273,8 +301,8 @@ object Dsl:
       *
       * Possible outputs: `12` or `21`.
       */
-    def par[A](flows: Free[C, A]*): Free[C, List[Fiber[F, A]]] =
-      sequence(flows.toList.map(fork))
+    def par[A](flows: Free[C, A]*)(using codec: parapet.CodecAvailability[A]): Free[C, List[Fiber[F, A]]] =
+      sequence(flows.toList.map(fork(_)))
 
     /** Suspends every operation that follows for `duration`.
       *
@@ -342,6 +370,14 @@ object Dsl:
     /** Executes `flow` asynchronously as a [[Fiber]]. The fiber runs concurrently and the returned handle can be
       * awaited via [[Fiber.join]] or cancelled.
       *
+      * The fork belongs to the current event: the handler goes on at once, but the process takes its next event only
+      * once every fork the handler started has ended, joined or not, and the forks those forks started. A fork that
+      * never ends keeps the process from its next event; work that should outlive the event is [[background]].
+      *
+      * In a replayable process with the journal on, the operations inside the fork are recorded under its own key, and
+      * the first of `join` and `cancel` records how the fork ended there, with its value encoded with `codec`. Without
+      * a codec the fork fails with [[io.parapet.exceptions.RecoveryContractViolation]].
+      *
       * Example:
       *
       * {{{
@@ -365,8 +401,8 @@ object Dsl:
       * yield ()
       * }}}
       */
-    def fork[A](flow: Free[C, A]): Free[C, Fiber[F, A]] =
-      Free.inject[[x] =>> FlowOp[F, x], C, Fiber[F, A]](Fork[F, C, A](flow))
+    def fork[A](flow: Free[C, A])(using codec: parapet.CodecAvailability[A]): Free[C, Fiber[F, A]] =
+      Free.inject[[x] =>> FlowOp[F, x], C, Fiber[F, A]](Fork[F, C, A](flow, codec.toOption))
 
     /** Registers one or more child processes under `parent`.
       *
@@ -413,8 +449,17 @@ object Dsl:
       *
       * Output: `winner`.
       */
-    def race[A, B](first: Free[C, A], second: Free[C, B]): Free[C, Either[A, B]] =
-      Free.inject[[x] =>> FlowOp[F, x], C, Either[A, B]](Race[F, C, A, B](first, second))
+    def race[A, B](first: Free[C, A], second: Free[C, B])(using
+        codecA: parapet.CodecAvailability[A],
+        codecB: parapet.CodecAvailability[B]
+    ): Free[C, Either[A, B]] =
+      Free.inject[[x] =>> FlowOp[F, x], C, Either[A, B]](
+        Race[F, C, A, B](
+          first,
+          second,
+          codecA.toOption.zip(codecB.toOption).map((a, b) => new EitherCodec()(using a, b))
+        )
+      )
 
     /** Suspends a side-effecting `F`-program inside the DSL.
       *
@@ -426,9 +471,12 @@ object Dsl:
       *
       * Prefer [[eval]] for plain (non-`F`) side effects; reserve `suspend` for cases where you genuinely need to lift
       * an existing `F[A]`.
+      *
+      * In a replayable process with the journal on, the outcome is recorded, and the value is encoded with the
+      * `Codec[A]` in scope. Without one the operation fails with a recovery contract violation before it runs.
       */
-    def suspend[A](thunk: => F[A]): Free[C, A] =
-      Free.inject[[x] =>> FlowOp[F, x], C, A](Suspend[F, C, A](() => thunk))
+    def suspend[A](thunk: => F[A])(using codec: parapet.CodecAvailability[A]): Free[C, A] =
+      Free.inject[[x] =>> FlowOp[F, x], C, A](Suspend[F, C, A](() => thunk, codec.toOption))
 
     /** Suspends a pure but lazy computation. The thunk is evaluated when the DSL program is interpreted, not when the
       * program value is constructed.
@@ -463,12 +511,28 @@ object Dsl:
       *   - later steps in the same handler flow may run immediately
       *   - the process will not accept its next mailbox event until all offloaded work completes
       *
-      * This differs from [[fork]] in one important way: a forked program is fully fire-and-forget, so the parent
-      * process keeps consuming new mailbox events while it runs. `offload` still gates the process before the next
-      * mailbox event.
+      * It differs from [[fork]] in three ways: it runs on the blocking pool, nothing inside it is recorded, and it
+      * returns no [[Fiber]]. It is skipped at replay, and a failure inside it is logged.
       */
-    def offload[A](thunk: => Free[C, A]): Free[C, Unit] =
-      Free.inject[[x] =>> FlowOp[F, x], C, Unit](Offload[F, C, A](() => thunk))
+    def offload(thunk: => Free[C, Unit]): Free[C, Unit] =
+      Free.inject[[x] =>> FlowOp[F, x], C, Unit](Offload[F, C](() => thunk))
+
+    /** Starts `thunk` as a background job: the handler goes on at once, and the process takes its next event while the
+      * job runs. The job ends when `thunk` does, when it is cancelled through the returned handle, or when the process
+      * stops.
+      *
+      * Nothing inside the job is recorded, and it is not started at replay, where its handle does nothing. So after a
+      * restart no job is running: a process that needs one starts it again on [[io.parapet.Event.Start]], which comes
+      * after replay. A job reports back to its process with events, which are journaled. A failure inside it is logged.
+      *
+      * Example:
+      *
+      * {{{
+      * case Start => background(receiveLoop).void
+      * }}}
+      */
+    def background(thunk: => Free[C, Unit]): Free[C, Cancellable[F]] =
+      Free.inject[[x] =>> FlowOp[F, x], C, Cancellable[F]](Background[F, C](() => thunk))
 
     /** Deprecated alias for [[offload]]. The old name suggested inline waiting semantics that are not actually
       * provided.
@@ -477,7 +541,7 @@ object Dsl:
       "Use offload(...) instead. blocking(...) starts work in the background and only gates the next mailbox event; it does not wait inline before the next ++ step.",
       since = "2026-05"
     )
-    def blocking[A](thunk: => Free[C, A]): Free[C, Unit] =
+    def blocking(thunk: => Free[C, Unit]): Free[C, Unit] =
       offload(thunk)
 
     /** Aborts the program with `error`. Subsequent steps are skipped unless the error is caught by [[handleError]].

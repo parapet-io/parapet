@@ -158,7 +158,7 @@ class Channel[F[_], Res <: Event](
     }.flatMap {
       case true =>
         val causationId = causationIdOf(req.id)
-        req.timeout.fold(unit)(timeout => fork(delay(timeout) ++ Timeout(req.id) ~> ref).void) ++
+        req.timeout.fold(unit)(timeout => background(delay(timeout) ++ Timeout(req.id) ~> ref).void) ++
           switch(waitForResponse) ++
           // Stamp the outbound request envelope with this request's causation id; the receiver's reply will carry
           // the same id back via scope auto-propagation, letting waitForResponse correlate it to `inFlight`.

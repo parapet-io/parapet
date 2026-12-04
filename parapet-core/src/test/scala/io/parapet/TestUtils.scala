@@ -1,7 +1,7 @@
 package io.parapet
 
 import io.parapet.dsl.Dsl.*
-import io.parapet.effect.{Effect, EffectFiber, Monad, Outcome, Poll}
+import io.parapet.effect.{Effect, EffectFiber, Monad, Outcome, Parallel, Poll}
 import io.parapet.runtime.*
 import io.parapet.runtime.Scheduler.{Deliver, SubmissionResult, Task}
 import io.parapet.{ParConfig, ProcessRef}
@@ -120,6 +120,11 @@ object TestUtils:
       body(new Poll[TestIO]:
         def apply[B](fa: TestIO[B]): TestIO[B] = fa)
 
+  /** Runs the effects one after another, on the calling thread. */
+  given Parallel[TestIO] with
+    def par(effects: Seq[TestIO[Unit]]): TestIO[Unit] =
+      TestIO.delay(effects.foreach(_.unsafeRun()))
+
   final class RuntimeFixture:
     val captured: ListBuffer[Envelope] = ListBuffer.empty
 
@@ -149,7 +154,8 @@ object TestUtils:
           impl.interpret(
             sender,
             context.getProcessState(ProcessRef.NoopRef).get,
-            scope
+            scope,
+            Recording.Off
           )
         )
         .unsafeRun()

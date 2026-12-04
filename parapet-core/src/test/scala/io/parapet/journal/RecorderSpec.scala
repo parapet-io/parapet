@@ -7,6 +7,7 @@ import org.scalatest.matchers.should.Matchers.*
 
 import java.util.concurrent.atomic.AtomicReference
 import java.util.concurrent.{ConcurrentHashMap, CopyOnWriteArrayList, CountDownLatch, CyclicBarrier, TimeUnit}
+import scala.concurrent.duration.*
 import scala.jdk.CollectionConverters.*
 import scala.util.{Failure, Success, Try}
 
@@ -55,9 +56,10 @@ class RecorderSpec extends AnyFunSuite:
       batchSize: Int,
       sink: Sink[TestIO, String],
       startId: Long = 0L,
-      writeMode: WriteMode = WriteMode.Buffered
+      writeMode: WriteMode = WriteMode.Buffered,
+      flushInterval: Option[FiniteDuration] = None
   ): Recorder[TestIO, String] =
-    Recorder(sink, Config(startId = startId, batchSize = batchSize, writeMode = writeMode))
+    Recorder(sink, Config(startId, batchSize, writeMode, flushInterval))
 
   private def startThread[A](name: String)(body: => A): Running[A] =
     val result = new AtomicReference[Try[A]]()
@@ -73,8 +75,13 @@ class RecorderSpec extends AnyFunSuite:
     thread.start()
     Running(thread, result)
 
+  /** Starts `recorder` on a thread of its own. TestIO runs a started fiber on the calling thread, so the writer runs on
+    * that thread until it stops. Returns once the writer waits for work: close requires a started recorder.
+    */
   private def startWriter(recorder: Recorder[TestIO, String]): Running[Unit] =
-    startThread("recorder-writer")(recorder.runWriter.unsafeRun())
+    val writer = startThread("recorder-writer")(recorder.start.unsafeRun())
+    awaitWaiting(writer, "writer")
+    writer
 
   private def awaitResult[A](running: Running[A], clue: String): Try[A] =
     running.thread.join(timeoutMillis)
@@ -162,6 +169,47 @@ class RecorderSpec extends AnyFunSuite:
     finally stop((admitting ++ writer.toVector)*)
   }
 
+  test("with a flush interval, a buffered batch that does not fill is written once the writer has waited that long") {
+    val sink   = new RecordingSink
+    val target = recorder(batchSize = 4, sink = sink, flushInterval = Some(20.millis))
+
+    // Admitted before the writer starts, so its first wait ends with both in the active batch.
+    target.admit("a").unsafeRun() shouldBe 1L
+    target.admit("b").unsafeRun() shouldBe 2L
+    val writer = startWriter(target)
+
+    try
+      awaitCondition("the partial batch was not written")(sink.appended.nonEmpty)
+      sink.appended shouldBe Vector(Vector(Entry(1L, "a"), Entry(2L, "b")))
+
+      target.admit("c").unsafeRun() shouldBe 3L
+      awaitCondition("the next partial batch was not written")(sink.appended.size == 2)
+      sink.appended(1) shouldBe Vector(Entry(3L, "c"))
+
+      // Waits that end with an empty active batch write nothing.
+      Thread.sleep(100L)
+      sink.appended.size shouldBe 2
+      target.close().unsafeRun()
+      awaitResult(writer, "writer").get
+      sink.appended.size shouldBe 2
+    finally stop(writer)
+  }
+
+  test("with a flush interval, a full batch is still written when it fills") {
+    val sink   = new RecordingSink
+    val target = recorder(batchSize = 2, sink = sink, flushInterval = Some(1.hour))
+    val writer = startWriter(target)
+
+    try
+      target.admit("a").unsafeRun() shouldBe 1L
+      target.admit("b").unsafeRun() shouldBe 2L
+      awaitCondition("the full batch was not written")(sink.appended.nonEmpty)
+      sink.appended shouldBe Vector(Vector(Entry(1L, "a"), Entry(2L, "b")))
+      target.close().unsafeRun()
+      awaitResult(writer, "writer").get
+    finally stop(writer)
+  }
+
   test("flush publishes the current partial batch and waits for the writer") {
     val sink   = new RecordingSink
     val target = recorder(batchSize = 4, sink = sink)
@@ -207,14 +255,13 @@ class RecorderSpec extends AnyFunSuite:
 
       sink.appended shouldBe Vector(Vector(Entry(1L, "a")))
       an[IllegalStateException] should be thrownBy target.admit("b").unsafeRun()
-      an[IllegalStateException] should be thrownBy target.advanceId().unsafeRun()
       an[IllegalStateException] should be thrownBy target.flush().unsafeRun()
     finally
       sink.releaseAppend()
       stop((Vector(writer, firstClose) ++ secondClose.toVector)*)
   }
 
-  test("publication preserves admission order and sequence gaps across batches") {
+  test("publication preserves admission order across batches") {
     val sink   = new RecordingSink
     val target = recorder(batchSize = 2, sink = sink)
     val writer = startWriter(target)
@@ -222,15 +269,14 @@ class RecorderSpec extends AnyFunSuite:
     try
       target.admit("a").unsafeRun() shouldBe 1L
       target.admit("b").unsafeRun() shouldBe 2L
-      target.advanceId().unsafeRun() shouldBe 3L
-      target.admit("c").unsafeRun() shouldBe 4L
-      target.admit("d").unsafeRun() shouldBe 5L
+      target.admit("c").unsafeRun() shouldBe 3L
+      target.admit("d").unsafeRun() shouldBe 4L
       target.close().unsafeRun()
       awaitResult(writer, "writer").get
 
       sink.appended shouldBe Vector(
         Vector(Entry(1L, "a"), Entry(2L, "b")),
-        Vector(Entry(4L, "c"), Entry(5L, "d"))
+        Vector(Entry(3L, "c"), Entry(4L, "d"))
       )
     finally stop(writer)
   }
@@ -289,10 +335,8 @@ class RecorderSpec extends AnyFunSuite:
       (failureOf(awaitResult(firstDurable, "first durable admission")) eq boom) shouldBe true
       (failureOf(awaitResult(second, "second durable admission")) eq boom) shouldBe true
       (failureOf(awaitResult(flush, "flush")) eq boom) shouldBe true
-      (failureOf(awaitResult(writer, "writer")) eq boom) shouldBe true
 
       assertSameFailure(boom)(target.admit("d").unsafeRun())
-      assertSameFailure(boom)(target.advanceId().unsafeRun())
       assertSameFailure(boom)(target.flush().unsafeRun())
       assertSameFailure(boom)(target.close().unsafeRun())
       sink.appended shouldBe empty
@@ -306,26 +350,31 @@ class RecorderSpec extends AnyFunSuite:
     val target = recorder(batchSize = 4, sink = sink)
     val writer = startWriter(target)
 
-    awaitWaiting(writer, "writer")
     writer.thread.interrupt()
-    val error = failureOf(awaitResult(writer, "writer"))
-    error shouldBe a[InterruptedException]
+    // start returns once the writer stops: the writer's failure is the recorder's.
+    awaitResult(writer, "writer").get
+    val error = intercept[InterruptedException](target.admit("a").unsafeRun())
 
-    assertSameFailure(error)(target.admit("a").unsafeRun())
-    assertSameFailure(error)(target.advanceId().unsafeRun())
     assertSameFailure(error)(target.flush().unsafeRun())
     assertSameFailure(error)(target.close().unsafeRun())
   }
 
-  test("a second writer is rejected without disturbing the active writer") {
+  test("close fails on a recorder that was never started, which has no writer to drain it") {
+    val target = recorder(batchSize = 4, sink = new RecordingSink)
+
+    target.admit("a").unsafeRun() shouldBe 1L
+    val error = the[IllegalStateException] thrownBy target.close().unsafeRun()
+    error.getMessage should include("not started")
+  }
+
+  test("a second start is rejected without disturbing the running writer") {
     val sink   = new RecordingSink
     val target = recorder(batchSize = 4, sink = sink)
     val writer = startWriter(target)
 
     try
-      awaitWaiting(writer, "writer")
-      val error = the[IllegalStateException] thrownBy target.runWriter.unsafeRun()
-      error.getMessage should include("already running or has terminated")
+      val error = the[IllegalStateException] thrownBy target.start.unsafeRun()
+      error.getMessage should include("already started")
 
       target.admit("a").unsafeRun() shouldBe 1L
       target.close().unsafeRun()
@@ -342,7 +391,6 @@ class RecorderSpec extends AnyFunSuite:
     try
       target.admit("last").unsafeRun() shouldBe Long.MaxValue
       an[IllegalStateException] should be thrownBy target.admit("overflow").unsafeRun()
-      an[IllegalStateException] should be thrownBy target.advanceId().unsafeRun()
 
       target.close().unsafeRun()
       awaitResult(writer, "writer").get
@@ -367,9 +415,15 @@ class RecorderSpec extends AnyFunSuite:
     finally stop(writer)
   }
 
-  test("construction rejects an invalid starting identifier or batch size") {
+  test("construction rejects an invalid starting identifier, batch size or flush interval") {
     val sink = new RecordingSink
 
     an[IllegalArgumentException] should be thrownBy recorder(batchSize = 1, sink = sink, startId = -1L)
     an[IllegalArgumentException] should be thrownBy recorder(batchSize = 0, sink = sink)
+    an[IllegalArgumentException] should be thrownBy recorder(batchSize = 1, sink = sink, flushInterval = Some(0.millis))
+    an[IllegalArgumentException] should be thrownBy recorder(
+      batchSize = 1,
+      sink = sink,
+      flushInterval = Some(-1.millis)
+    )
   }

@@ -17,8 +17,9 @@ import java.util.concurrent.atomic.{AtomicBoolean, AtomicLong}
   *
   * Ids continue across restarts: the first snapshot of a ref in a run is numbered after the latest one already in
   * storage. Snapshots of *different* processes may be created concurrently; for a *single* process, [[create]] /
-  * [[createAsync]] must be called serially. A call whose `seq` is not strictly greater than that process's previous
-  * snapshot fails - it signals a concurrent/out-of-order call, and therefore a torn read of the mutating state.
+  * [[createAsync]] must be called serially. A call whose `seq` is lower than that process's previous snapshot's fails -
+  * it signals a concurrent/out-of-order call, and therefore a torn read of the mutating state. An equal `seq` is a
+  * newer state that covers the same journal entries; ids order the snapshots.
   */
 final class SnapshotManager[F[_]] private (
     storage: SnapshotStorage[F],
@@ -38,7 +39,7 @@ final class SnapshotManager[F[_]] private (
   /** Captures `process`'s current state as a new snapshot of `ref` and stores it synchronously.
     *
     * @param seq
-    *   position of the last delivery `process` consumed; `0` when no delivery has been consumed yet.
+    *   the `seq` of the last journaled delivery the state of `process` includes; `0` when it includes none.
     */
   def create(ref: ProcessRef.Unknown, process: Snapshotable, seq: Long): F[Snapshot] =
     build(ref, process, seq).flatMap(snapshot => storage.store(snapshot).as(snapshot))
@@ -101,7 +102,7 @@ final class SnapshotManager[F[_]] private (
 
   private def build(ref: ProcessRef.Unknown, process: Snapshotable, seq: Long): F[Snapshot] =
     seededCounter(ref).map { counter =>
-      requireIncreasingSeq(ref, seq)
+      requireNonDecreasingSeq(ref, seq)
       val id       = counter.incrementAndGet()
       val parentId = Option(lineage.get(ref)).map(_.longValue()).getOrElse(0L)
       val snapshot = Snapshot(
@@ -119,19 +120,19 @@ final class SnapshotManager[F[_]] private (
       snapshot
     }
 
-  /** Advances the ref's last snapshot seq to `seq`, requiring it to be strictly greater than the previous one.
+  /** Advances the ref's last snapshot seq to `seq`, requiring it not to be lower than the previous one.
     *
-    * Guards the per-process serialization contract: successive snapshots of a ref must have a strictly greater seq. A
+    * Guards the per-process serialization contract: the seqs of successive snapshots of a ref never go down. A
     * violation means [[create]] was called concurrently or out of order for the same process.
     */
-  private def requireIncreasingSeq(ref: ProcessRef.Unknown, seq: Long): Unit =
+  private def requireNonDecreasingSeq(ref: ProcessRef.Unknown, seq: Long): Unit =
     lastSeq.compute(
       ref,
       (_, previous) =>
-        if previous == null || seq > previous.longValue() then seq
+        if previous == null || seq >= previous.longValue() then seq
         else
           throw new IllegalStateException(
-            s"out-of-order snapshot for $ref: seq $seq is not greater than the previous snapshot's seq $previous; " +
+            s"out-of-order snapshot for $ref: seq $seq is lower than the previous snapshot's seq $previous; " +
               s"create/createAsync must be called serially per process"
           )
     )
@@ -163,8 +164,9 @@ final class SnapshotManager[F[_]] private (
         signal.complete(()).void
     }
 
+  // The worker waits for snapshots and writes files, so it runs on the blocking pool.
   private def startWorker(): F[Unit] =
-    effect.start(drainLoop).void
+    effect.startBlocking(drainLoop).void
 
 object SnapshotManager:
 
