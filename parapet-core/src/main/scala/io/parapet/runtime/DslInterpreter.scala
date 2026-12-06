@@ -172,7 +172,7 @@ object DslInterpreter:
                           body
                             .foldMap(branch(key, childFiberTracker))
                             .flatMap(a => childFiberTracker.waitForCompletion.as(a)),
-                          effect.pure(())
+                          childFiberTracker.close
                         )
                       yield Fiber
                         .RuntimeFiber(
@@ -185,7 +185,8 @@ object DslInterpreter:
                     fiberTracker,
                     body
                       .foldMap(off(childFiberTracker))
-                      .flatMap(a => childFiberTracker.waitForCompletion.as(a))
+                      .flatMap(a => childFiberTracker.waitForCompletion.as(a)),
+                    childFiberTracker.close
                   ).map(fiber => Fiber.RuntimeFiber(fiber).asInstanceOf[A])
 
             case delay: Delay[F] =>
@@ -243,15 +244,19 @@ object DslInterpreter:
               effect.pure(().asInstanceOf[A])
 
             case Offload(body) =>
-              val offloaded = logFailure("offload", body().asInstanceOf[DslF[F, Unit]].foldMap(off(fiberTracker)))
-              // todo drop startBlocking and pass ExecutionContext directly
-              effect.uncancellable(_ =>
-                effect
-                  .startBlocking(offloaded)
-                  .flatMap(fiber =>
-                    processState.fibers.add(UUID.randomUUID().toString, fiber).map(_ => ().asInstanceOf[A])
-                  )
-              )
+              val childFiberTracker = new FiberTracker[F]()
+              trackBackground(
+                fiberTracker,
+                logFailure(
+                  "offload",
+                  body()
+                    .asInstanceOf[DslF[F, Unit]]
+                    .foldMap(off(childFiberTracker))
+                    .flatMap(_ => childFiberTracker.waitForCompletion)
+                ),
+                childFiberTracker.close,
+                blocking = true
+              ).map(_ => ().asInstanceOf[A])
 
             case Background(_) if context.replaying =>
               effect.pure(NotStarted.asInstanceOf[A])
@@ -441,19 +446,21 @@ object DslInterpreter:
         }
       }
 
-    private def trackBackground[A](tracker: FiberTracker[F], body: F[A]): F[EffectFiber[F, A]] =
-      trackBackground(tracker, body, effect.pure(()))
-
-    private def trackBackground[A](tracker: FiberTracker[F], body: F[A], onCancel: => F[Unit]): F[EffectFiber[F, A]] =
+    private def trackBackground[A](
+        tracker: FiberTracker[F],
+        body: F[A],
+        onExit: => F[Unit],
+        blocking: Boolean = false
+    ): F[EffectFiber[F, A]] =
       val id = UUID.randomUUID().toString
       for {
         tracked <- Deferred[F, Unit]()
         fiber   <- effect.uncancellable { _ =>
-          effect
-            .start(effect.guarantee(tracked.get >> body)(tracker.remove(id)))
+          val run = effect.guarantee(tracked.get >> body)(effect.guarantee(onExit)(tracker.remove(id)))
+          // todo drop startBlocking and pass ExecutionContext directly
+          (if blocking then effect.startBlocking(run) else effect.start(run))
             .flatMap(fiber => tracker.add(id, fiber) >> tracked.complete(()).map(_ => fiber))
         }
       } yield new EffectFiber[F, A]:
         def join: F[Outcome[A]] = fiber.join
-        // A job cancelled before it starts runs no finalizer, so the cancel removes it.
-        def cancel: F[Unit] = fiber.cancel >> onCancel >> tracker.remove(id)
+        def cancel: F[Unit] = fiber.cancel >> effect.guarantee(onExit)(tracker.remove(id))
