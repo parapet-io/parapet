@@ -25,7 +25,8 @@ trait BasicCatsEffectSpec extends IntegrationSpec[IO] with CatsEffectParApp:
 
 class AskSpec extends io.parapet.tests.intg.AskSpec[IO] with BasicCatsEffectSpec
 
-class BlockingSpec extends io.parapet.tests.intg.BlockingSpec[IO] with BasicCatsEffectSpec
+class BlockingSpec  extends io.parapet.tests.intg.BlockingSpec[IO] with BasicCatsEffectSpec
+class InnerForkSpec extends io.parapet.tests.intg.InnerForkSpec[IO] with BasicCatsEffectSpec
 
 class BackgroundSpec extends io.parapet.tests.intg.BackgroundSpec[IO] with BasicCatsEffectSpec
 

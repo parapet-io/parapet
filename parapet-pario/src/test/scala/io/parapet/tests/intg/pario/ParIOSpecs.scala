@@ -24,6 +24,8 @@ class BlockingSpec extends io.parapet.tests.intg.BlockingSpec[ParIO] with BasicP
 
 class BackgroundSpec extends io.parapet.tests.intg.BackgroundSpec[ParIO] with BasicParIOSpec
 
+class InnerForkSpec extends io.parapet.tests.intg.InnerForkSpec[ParIO] with BasicParIOSpec
+
 @Ignore
 class ChannelSpec extends io.parapet.tests.intg.ChannelSpec[ParIO] with BasicParIOSpec:
   override val config: ParConfig = ParConfig(-1, SchedulerConfig(1))

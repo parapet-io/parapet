@@ -98,14 +98,14 @@ object DslInterpreter:
         interpretIn(sender, processState, next, recording, counter, fiberTracker)
 
       // A body that records nothing. Nothing under Off takes a number, so the counter is never read.
-      def off: ([x] =>> FlowOp[F, x]) ~> F =
+      def off(fiberTracker: FiberTracker[F]): ([x] =>> FlowOp[F, x]) ~> F =
         interpretIn(sender, processState, scope, Recording.Off, counter, fiberTracker)
 
       def refuse[A](reason: String): F[A] =
         effect.raiseError(RecoveryContractViolation(processState.process.ref, reason))
 
       // A new branch at `key`, with a counter of its own.
-      def branch(key: EffectKey): ([x] =>> FlowOp[F, x]) ~> F =
+      def branch(key: EffectKey, fiberTracker: FiberTracker[F]): ([x] =>> FlowOp[F, x]) ~> F =
         interpretIn(sender, processState, scope, Recording.Branch(key), new AtomicInteger(0), fiberTracker)
 
       // Nothing waits for the outcome of `work`, so its failure is logged.
@@ -123,7 +123,7 @@ object DslInterpreter:
             case UnitFlow() =>
               effect.pure(())
 
-            case Unrecorded(body) => body.asInstanceOf[DslF[F, A]].foldMap(off).asInstanceOf[F[A]]
+            case Unrecorded(body) => body.asInstanceOf[DslF[F, A]].foldMap(off(fiberTracker)).asInstanceOf[F[A]]
 
             case Send(event, senderOverride, receiver, receivers) =>
               if context.replaying then effect.pure(())
@@ -156,7 +156,8 @@ object DslInterpreter:
                 .foldMap(same(scope))
 
             case Fork(flow, codec) =>
-              val body = flow.asInstanceOf[DslF[F, Any]]
+              val body              = flow.asInstanceOf[DslF[F, Any]]
+              val childFiberTracker = new FiberTracker[F]()
               recording match
                 case Recording.Branch(prefix) =>
                   codec match
@@ -166,7 +167,13 @@ object DslInterpreter:
                         // The parent takes the number before the body starts, so the body's prefix does not depend
                         // on which fiber runs first.
                         key   <- effect.delay(nextKey(prefix, counter, PathSegment.Kind.Fork))
-                        fiber <- trackBackground(fiberTracker, body.foldMap(branch(key)), effect.pure(()))
+                        fiber <- trackBackground(
+                          fiberTracker,
+                          body
+                            .foldMap(branch(key, childFiberTracker))
+                            .flatMap(a => childFiberTracker.waitForCompletion.as(a)),
+                          effect.pure(())
+                        )
                       yield Fiber
                         .RuntimeFiber(
                           recordedFork(processState.process.ref, key, codec.asInstanceOf[Codec[Any]], fiber)
@@ -174,9 +181,12 @@ object DslInterpreter:
                         .asInstanceOf[A]
 
                 case Recording.Off =>
-                  trackBackground(fiberTracker, body.foldMap(off)).map(fiber =>
-                    Fiber.RuntimeFiber(fiber).asInstanceOf[A]
-                  )
+                  trackBackground(
+                    fiberTracker,
+                    body
+                      .foldMap(off(childFiberTracker))
+                      .flatMap(a => childFiberTracker.waitForCompletion.as(a))
+                  ).map(fiber => Fiber.RuntimeFiber(fiber).asInstanceOf[A])
 
             case delay: Delay[F] =>
               if context.replaying then effect.pure(()) else effect.sleep(delay.duration)
@@ -215,10 +225,10 @@ object DslInterpreter:
                           val first0 =
                             first
                               .asInstanceOf[DslF[F, Any]]
-                              .foldMap(branch(nextKey(key, counter, PathSegment.Kind.RaceLeft)))
+                              .foldMap(branch(nextKey(key, counter, PathSegment.Kind.RaceLeft), fiberTracker))
                           val second0 = second
                             .asInstanceOf[DslF[F, Any]]
-                            .foldMap(branch(nextKey(key, counter, PathSegment.Kind.RaceRight)))
+                            .foldMap(branch(nextKey(key, counter, PathSegment.Kind.RaceRight), fiberTracker))
                           effect.race(first0, second0).asInstanceOf[F[A]]
                         },
                         codec = codec.asInstanceOf[Codec[A]]
@@ -233,7 +243,7 @@ object DslInterpreter:
               effect.pure(().asInstanceOf[A])
 
             case Offload(body) =>
-              val offloaded = logFailure("offload", body().asInstanceOf[DslF[F, Unit]].foldMap(off))
+              val offloaded = logFailure("offload", body().asInstanceOf[DslF[F, Unit]].foldMap(off(fiberTracker)))
               // todo drop startBlocking and pass ExecutionContext directly
               effect.uncancellable(_ =>
                 effect
