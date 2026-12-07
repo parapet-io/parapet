@@ -780,8 +780,8 @@ object Scheduler:
             processState.stop().flatMap {
               case true =>
                 stopChildProcesses >>
-                  processState.fibers.cancelAll >>
-                  processState.background.cancelAndClear >>
+                  processState.fibers.close >>
+                  processState.background.close >>
                   Effect
                     .observeOutcome(
                       deliverStopEvent(
