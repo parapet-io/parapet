@@ -13,9 +13,11 @@ import scala.collection.mutable
 import scala.concurrent.CancellationException
 import scala.jdk.CollectionConverters.*
 import scala.util.Try
-
-//trait EffectStore[F[_]]:
-//  def
+import io.parapet.journal.log.SegmentFooter
+import io.parapet.journal.effect.EffectLog.Footer
+import io.parapet.journal.effect.EffectLog.SeqRange
+import org.slf4j.LoggerFactory
+import scala.collection.mutable.ListBuffer
 
 /** The effect logs of all processes: one [[EffectLog]] per process, in `<dataDir>/effects/<process ID>`, where the ID
   * is [[FileUtils.processId]] of the process's reference. A process's log is created when its first record is written.
@@ -34,6 +36,7 @@ final class EffectStore[F[_]](config: JournalConfig, clock: Clock = Clock())(usi
 ):
   require(config.maxOpenLogs > 0, s"maxOpenLogs must be positive, got ${config.maxOpenLogs}")
 
+  private val logger          = LoggerFactory.getLogger(getClass)
   private val directory = Path.of(config.dataDir).resolve("effects")
 
   // Every log, by its process.
@@ -44,6 +47,8 @@ final class EffectStore[F[_]](config: JournalConfig, clock: Clock = Clock())(usi
 
   // The logs that hold their open file, the least recently written first.
   private val active = new LRU[String, EffectLog](config.maxOpenLogs, (_, log) => log.release().get)
+
+  private val effectOutcomes = mutable.HashMap.empty[String, EffectOutcomes]
 
   // The highest seq in any log, durable under the configured durability.
   @volatile private var highestSeq = Option.empty[Long]
@@ -64,6 +69,7 @@ final class EffectStore[F[_]](config: JournalConfig, clock: Clock = Clock())(usi
             val log = newLog(process, logDirectory)
             logs(process) = log
             log.init()
+            effectOutcomes += process -> new EffectOutcomes(log)
             log.maxSeq().foreach { seq =>
               lastSeqs(process) = seq
               raiseHighest(seq)
@@ -86,6 +92,10 @@ final class EffectStore[F[_]](config: JournalConfig, clock: Clock = Clock())(usi
         written >> write(group)
       }
     }
+
+  def getOutcome(process: ProcessRef.Unknown, key: EffectKey): Option[EffectOutcome] = {
+    effectOutcomes.get(process.value).flatMap(o => o.get(key))
+  }
 
   /** The highest delivery `seq` in any effect log, or None when no log holds a record. */
   def maxSeq: F[Option[Long]] =
@@ -191,6 +201,48 @@ final class EffectStore[F[_]](config: JournalConfig, clock: Clock = Clock())(usi
 
   private def raiseHighest(seq: Long): Unit =
     highestSeq = Some(highestSeq.fold(seq)(Math.max(_, seq)))
+
+  private def range(entries: List[EffectEntry]): Option[SeqRange]= 
+    if entries.nonEmpty then Some(SeqRange(entries.head.key.deliverySeq, entries.last.key.deliverySeq))
+    else Option.empty
+  
+  // Effect outcomes per process
+  class EffectOutcomes(log: EffectLog) {
+    val outcomes: mutable.Map[EffectKey, EffectOutcome] = mutable.Map.empty
+    var entrires: ListBuffer[(SeqRange, () => List[EffectEntry])] = ListBuffer.empty
+    var currentRange = SeqRange(-1, -1)
+
+    def init(): Unit =  { 
+      log.readFooters().map { (p, f) => {
+        entrires :+ (SeqRange(f.footer.minSeq, f.footer.maxSeq), () => log.readSegment(p))
+      }}
+      val active = log.readActive()
+      range(active) match
+        case Some(range) => entrires :+ (range, () => active)
+        case None => ()
+    
+    }
+
+    def get(key: EffectKey): Option[EffectOutcome] = {
+      require(key.deliverySeq >= currentRange.minSeq, 
+        s"out of range seq. ${key.deliverySeq}} should be >= ${currentRange.minSeq}")
+       if (!currentRange.contains(key.deliverySeq)) {  
+          while (entrires.nonEmpty) {
+            val (range, entries) = entrires.remove(0)
+             if (range.contains(key.deliverySeq)) {
+              logger.debug(s"found range=$range for ${key.deliverySeq}")
+              outcomes.clear()
+              entries().foreach { e => 
+                outcomes.put(e.key,e.outcome)
+              }
+              currentRange=range
+             }
+          }
+       }
+        outcomes.get(key)
+    }
+
+  }  
 
 object EffectStore:
 
