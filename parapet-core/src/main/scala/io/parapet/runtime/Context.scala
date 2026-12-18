@@ -36,7 +36,7 @@ import java.util.concurrent.ConcurrentHashMap
   *   per-process pipeline of [[EventTransformer]]s registered before startup.
   */
 class Context[F[_]](
-    config: ParConfig,
+    val config: ParConfig,
     val eventTransformers: EventTransformers,
     private[parapet] val snapshotManager: Option[SnapshotManager[F]],
     private[parapet] val deliveryJournal: Option[DeliveryJournal[F]],

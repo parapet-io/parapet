@@ -39,6 +39,10 @@ object Monad:
     }
 
   extension [F[_]: Monad, A](fa: F[A])
+
+    def >>=[B](f: A => F[B]): F[B] =
+      fa.flatMap(a => f(a))
+
     /** Sequences `fa` then `fb`, discarding the first result. */
     def >>[B](fb: => F[B]): F[B] =
       fa.flatMap(_ => fb)

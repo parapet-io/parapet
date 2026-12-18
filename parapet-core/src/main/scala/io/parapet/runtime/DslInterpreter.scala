@@ -6,6 +6,7 @@ import io.parapet.effect.Fiber.RuntimeFiber
 import io.parapet.effect.Monad.*
 import io.parapet.effect.{Cancellable, Deferred, Effect, EffectFiber, Fiber, Outcome}
 import io.parapet.exceptions.{RecordedEffectException, RecoveryContractViolation}
+import io.parapet.journal.EffectReplayPolicy
 import io.parapet.journal.effect.{EffectEntry, EffectKey, EffectOutcome, FailureData, PathSegment}
 import io.parapet.runtime.Context.{FiberTracker, ProcessState}
 import io.parapet.runtime.Scheduler.{Deliver, ProcessQueueIsFull}
@@ -199,11 +200,18 @@ object DslInterpreter:
               recording match
                 case Recording.Off            => effect.suspend(thunk())
                 case Recording.Branch(prefix) =>
-                  if context.replaying then refuse("replay of a recorded suspend is not supported yet")
-                  else
-                    codec match
-                      case None => refuse("suspend has no codec for its value, so its outcome cannot be recorded")
-                      case Some(codec) => recordSuspend(processState.process.ref, prefix, counter, thunk, codec)
+                  if (context.replaying) {
+                    codec.fold(refuse("suspend has no codec for its value, so its outcome cannot be recorded"))(codec =>
+                      effect
+                        .delay(nextKey(prefix, counter, PathSegment.Kind.Suspend))
+                        .flatMap(key =>
+                          replayEffect(processState.process.ref, key, codec, () => effect.suspend(thunk()))
+                        )
+                    )
+                  } else
+                    codec.fold(refuse("suspend has no codec for its value, so its outcome cannot be recorded"))(codec =>
+                      recordSuspend(processState.process.ref, prefix, counter, thunk, codec)
+                    )
 
             case SuspendF(thunk) =>
               effect
@@ -324,6 +332,27 @@ object DslInterpreter:
               body
                 .asInstanceOf[DslF[F, A]]
                 .foldMap(same(f(scope)))
+
+    private def replayEffect[A](
+        processRef: ProcessRef.Unknown,
+        key: EffectKey,
+        codec: Codec[A],
+        fallback: () => F[A]
+    ): F[A] =
+      context.effectJournal.get.getOutcome(processRef, key).flatMap {
+        case Some(outcome) =>
+          outcome match {
+            case EffectOutcome.Success(result) => effect.delay(codec.decode(result).get)
+            case EffectOutcome.Failure(data)   => effect.raiseError(RecordedEffectException.toException(data))
+            case EffectOutcome.Cancelled()     => effect.canceled.asInstanceOf[F[A]]
+          }
+        case None =>
+          context.config.journal.effectReplayPolicy match {
+            case EffectReplayPolicy.Execute  => fallback()
+            case EffectReplayPolicy.FailFast =>
+              effect.raiseError(RecoveryContractViolation(processRef, s"missing outcome for key=$key"))
+          }
+      }
 
     /** Runs a recorded `suspend` live. It takes the branch's next number, runs the effect, admits the outcome to the
       * effect journal, then continues with the value, or raises the exception built from the recorded failure.
