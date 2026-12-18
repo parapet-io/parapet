@@ -2,8 +2,9 @@ package io.parapet.runtime
 
 import io.parapet.dsl.Dsl.*
 import io.parapet.dsl.{Dsl, Free, FunctionK, ~>}
-import io.parapet.effect.Fiber.RuntimeFiber
+import io.parapet.effect.Fiber.{PureFiber, RuntimeFiber}
 import io.parapet.effect.Monad.*
+import io.parapet.effect.Outcome.{Canceled, Failed, Succeeded}
 import io.parapet.effect.{Cancellable, Deferred, Effect, EffectFiber, Fiber, Outcome}
 import io.parapet.exceptions.{RecordedEffectException, RecoveryContractViolation}
 import io.parapet.journal.EffectReplayPolicy
@@ -98,6 +99,9 @@ object DslInterpreter:
       def same(next: Scope): ([x] =>> FlowOp[F, x]) ~> F =
         interpretIn(sender, processState, next, recording, counter, fiberTracker)
 
+      def same1(fiberTracker: FiberTracker[F]): ([x] =>> FlowOp[F, x]) ~> F =
+        interpretIn(sender, processState, scope, Recording.Off, counter, fiberTracker)
+
       // A body that records nothing. Nothing under Off takes a number, so the counter is never read.
       def off(fiberTracker: FiberTracker[F]): ([x] =>> FlowOp[F, x]) ~> F =
         interpretIn(sender, processState, scope, Recording.Off, counter, fiberTracker)
@@ -164,22 +168,44 @@ object DslInterpreter:
                   codec match
                     case None        => refuse("fork has no codec for its value, so its end cannot be recorded")
                     case Some(codec) =>
-                      for
-                        // The parent takes the number before the body starts, so the body's prefix does not depend
-                        // on which fiber runs first.
-                        key   <- effect.delay(nextKey(prefix, counter, PathSegment.Kind.Fork))
-                        fiber <- trackBackground(
-                          fiberTracker,
-                          body
-                            .foldMap(branch(key, childFiberTracker))
-                            .flatMap(a => childFiberTracker.waitForCompletion.as(a)),
-                          childFiberTracker.close
-                        )
-                      yield Fiber
-                        .RuntimeFiber(
-                          recordedFork(processState.process.ref, key, codec.asInstanceOf[Codec[Any]], fiber)
-                        )
-                        .asInstanceOf[A]
+
+                      if (context.replaying) {
+                        for {
+                          key <- effect.delay(nextKey(prefix, counter, PathSegment.Kind.Fork))
+                          f   <- replayFork(
+                            processState.process.ref,
+                            key,
+                            codec,
+                            () =>
+                              trackBackground(
+                                fiberTracker,
+                                body
+                                  .foldMap(same1(childFiberTracker))
+                                  .flatMap(a => childFiberTracker.waitForCompletion.as(a)),
+                                childFiberTracker.close
+                              ).map(fiber => Fiber.RuntimeFiber(fiber).asInstanceOf[A])
+                          )
+                        } yield f
+
+                      } else {
+                        for
+                          // The parent takes the number before the body starts, so the body's prefix does not depend
+                          // on which fiber runs first.
+                          key   <- effect.delay(nextKey(prefix, counter, PathSegment.Kind.Fork))
+                          fiber <- trackBackground(
+                            fiberTracker,
+                            body
+                              .foldMap(branch(key, childFiberTracker))
+                              .flatMap(a => childFiberTracker.waitForCompletion.as(a)),
+                            childFiberTracker.close
+                          )
+                        yield Fiber
+                          .RuntimeFiber(
+                            recordedFork(processState.process.ref, key, codec.asInstanceOf[Codec[Any]], fiber)
+                          )
+                          .asInstanceOf[A]
+
+                      }
 
                 case Recording.Off =>
                   trackBackground(
@@ -332,6 +358,28 @@ object DslInterpreter:
               body
                 .asInstanceOf[DslF[F, A]]
                 .foldMap(same(f(scope)))
+
+    private def replayFork[A](
+        processRef: ProcessRef.Unknown,
+        key: EffectKey,
+        codec: Codec[A],
+        fallback: () => F[Fiber[F, A]]
+    ): F[Fiber[F, A]] =
+      context.effectJournal.get.getOutcome(processRef, key).flatMap {
+        case Some(outcome) =>
+          outcome match {
+            case EffectOutcome.Success(result) => effect.delay(PureFiber(Succeeded(codec.decode(result).get)))
+            case EffectOutcome.Failure(data)   =>
+              effect.delay(PureFiber(Failed(RecordedEffectException.toException(data))))
+            case EffectOutcome.Cancelled() => effect.delay(PureFiber(Canceled()))
+          }
+        case None =>
+          context.config.journal.effectReplayPolicy match {
+            case EffectReplayPolicy.Execute  => fallback()
+            case EffectReplayPolicy.FailFast =>
+              effect.raiseError(RecoveryContractViolation(processRef, s"missing outcome for key=$key"))
+          }
+      }
 
     private def replayEffect[A](
         processRef: ProcessRef.Unknown,
