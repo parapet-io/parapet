@@ -25,7 +25,8 @@ class JournalStoreLocalSpec extends AnyFunSuite:
       a,
       receiver,
       cause,
-      s"e$seq".getBytes(UTF_8)
+      s"e$seq".getBytes(UTF_8),
+      processVersion = 1L
     )
 
   private def newDirectory(): Path = Files.createTempDirectory("journal-spec")

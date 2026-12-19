@@ -33,7 +33,8 @@ class DeliveryJournalIntgSpec extends AnyFunSuite:
 
   extension [A](fa: ParIO[A]) private def run(): A = fa.unsafeRunSync()
 
-  private def draft(id: Long): JournalDraft = JournalDraft(id, ref, ref, 0L, ECodec.encode(E(id)).get)
+  private def draft(id: Long): JournalDraft =
+    JournalDraft(id, ref, ref, 0L, ECodec.encode(E(id)).get, processVersion = 1L)
 
   private def storeAt(dir: Path): JournalStoreLocal[ParIO] =
     new JournalStoreLocal[ParIO](JournalStoreLocal.Config(dir))
@@ -259,8 +260,8 @@ class DeliveryJournalIntgSpec extends AnyFunSuite:
     val store  = new ControlledStore(gateFirst = false)
     val active = fresh(store)
     try
-      active.journal.admit(JournalDraft(1L, ref, ref, 0L, codec.encode(E(7)).get)).run()
-      active.journal.admit(JournalDraft(2L, ref, ref, 0L, codec.encode(Other()).get)).run()
+      active.journal.admit(JournalDraft(1L, ref, ref, 0L, codec.encode(E(7)).get, processVersion = 1L)).run()
+      active.journal.admit(JournalDraft(2L, ref, ref, 0L, codec.encode(Other()).get, processVersion = 1L)).run()
       active.journal.flush().run()
       val entries = store.appendAttempts.flatten
       entries.map(_.kind) shouldBe Vector.fill(2)(JournalEntry.Kind.Event)
@@ -292,7 +293,7 @@ class DeliveryJournalIntgSpec extends AnyFunSuite:
         }
         val before    = calls.get()
         val admission = context.encodeEvent(E(1L), failing).flatMap { encoded =>
-          context.admit(JournalDraft(1L, ref, ref, 0L, encoded))
+          context.admit(JournalDraft(1L, ref, ref, 0L, encoded, processVersion = 1L))
         }
         calls.get() shouldBe before
         assertSameFailure(boom)(admission.run())
@@ -302,7 +303,7 @@ class DeliveryJournalIntgSpec extends AnyFunSuite:
       val seq = context
         .encodeEvent(E(2L), ECodec)
         .flatMap { encoded =>
-          context.admit(JournalDraft(2L, ref, ref, 0L, encoded))
+          context.admit(JournalDraft(2L, ref, ref, 0L, encoded, processVersion = 1L))
         }
         .run()
       seq shouldBe 1L

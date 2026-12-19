@@ -13,8 +13,8 @@ class DeliveryLogSpec extends AnyFunSuite:
 
   private val process = ProcessRef[Event]("a")
 
-  private def entry(seq: Long, id: Long, cause: Long = 0L): JournalEntry =
-    JournalEntry(seq, id, process, process, cause, s"e$seq".getBytes(UTF_8))
+  private def entry(seq: Long, id: Long, cause: Long = 0L, processVersion: Long = 1L): JournalEntry =
+    JournalEntry(seq, id, process, process, cause, s"e$seq".getBytes(UTF_8), processVersion)
 
   private def newDirectory(): Path = Files.createTempDirectory("delivery-log-spec")
 
@@ -33,7 +33,8 @@ class DeliveryLogSpec extends AnyFunSuite:
   test("a segment is named by its sequence range, and its header and footer describe its entries") {
     val dir   = newDirectory()
     val first = open(dir, maxSegmentSize = 1024L * 1024L)
-    List(entry(3L, id = 7L), entry(4L, id = 2L, cause = 9L), entry(6L, id = 5L)).foreach(first.append(_).get)
+    List(entry(3L, id = 7L), entry(4L, id = 2L, cause = 9L), entry(6L, id = 5L, processVersion = 2L))
+      .foreach(first.append(_).get)
     first.close()
     // The next init seals the segment.
     val log = open(dir)
@@ -45,6 +46,7 @@ class DeliveryLogSpec extends AnyFunSuite:
       val segment = log.readSegment(path).get
       segment.header shouldBe DeliveryLog.Header(id = 7L, seq = 3L)
       segment.entries.map(_.seq) shouldBe List(3L, 4L, 6L)
+      segment.entries.map(_.processVersion) shouldBe List(1L, 1L, 2L)
       new String(segment.entries.head.event, UTF_8) shouldBe "e3"
     finally log.close()
   }

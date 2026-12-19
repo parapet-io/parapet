@@ -36,11 +36,12 @@ package object exceptions {
   /** Raised when an event arrives at a process whose `handle` is not defined for it. */
   case class EventMatchException(message: String) extends RuntimeException(message)
 
-  /** Raised when a replayable process runs an operation whose outcome cannot be recovered. It bypasses the process's
-    * error handling and stops the application.
+  /** Raised when a replayable process runs an operation whose outcome cannot be recovered, or has to replay a delivery
+    * recorded at another [[io.parapet.Process.version]]. It bypasses the process's error handling and stops the
+    * application.
     *
     * @param reason
-    *   why the outcome cannot be recovered.
+    *   why the process cannot be recovered.
     * @param cause
     *   the error that made it so, if any.
     */

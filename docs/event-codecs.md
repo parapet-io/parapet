@@ -52,7 +52,9 @@ Journal entries now hold opaque application bytes and a runtime record kind
 (`Event` or `Registration`). Registration routing does not depend on application
 schemas or payload contents.
 
-The delivery segment codec version is now 2; standalone journal entry blobs use
-format 3. Earlier schema-bearing journal formats are rejected and require an
-explicit migration. Removing the old metadata without migrating application
-payloads would lose the information their decoders previously depended on.
+Each entry also holds the `Process.version` its receiver had when the delivery
+was recorded. Recovery fails when it has to replay an entry recorded at another
+version; entries covered by a snapshot are not replayed.
+
+The journal layout is not stable yet: it can change without a new format
+version, and journals written by earlier builds are not supported.

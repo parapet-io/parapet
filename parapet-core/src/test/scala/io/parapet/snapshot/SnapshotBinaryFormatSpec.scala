@@ -13,7 +13,7 @@ class SnapshotBinaryFormatSpec extends AnyFunSuite:
   private val ref = ProcessRef[Event]("format-spec/proc a") // non-ASCII-safe ref exercises UTF-8 encoding
 
   private def snapshot(state: Array[Byte], id: Long = 1L, parentId: Long = 0L, seq: Long = 0L, createdAt: Long = 0L) =
-    Snapshot(Snapshot.Metadata(ref, id, parentId, seq, createdAt, schemaVersion = 1L), state)
+    Snapshot(Snapshot.Metadata(ref, id, parentId, seq, createdAt, processVersion = 1L), state)
 
   private def crc32(bytes: Array[Byte]): Int =
     val crc = new CRC32(); crc.update(bytes); crc.getValue.toInt

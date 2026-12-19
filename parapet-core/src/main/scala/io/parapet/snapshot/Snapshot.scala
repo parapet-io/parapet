@@ -21,8 +21,8 @@ object Snapshot {
     *   `0` when the state includes none. Deliveries that are not journaled have no `seq`.
     * @param createdAt
     *   creation time
-    * @param schemaVersion
-    *   version of the serialized state layout
+    * @param processVersion
+    *   [[io.parapet.Process.version]] of the process when the snapshot was taken
     */
   final case class Metadata(
       processRef: ProcessRef.Unknown,
@@ -30,6 +30,6 @@ object Snapshot {
       parentId: Long,
       seq: Long,
       createdAt: Long,
-      schemaVersion: Long
+      processVersion: Long
   )
 }

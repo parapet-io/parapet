@@ -65,8 +65,13 @@ class Context[F[_]](
   /** Enqueues an asynchronous snapshot of `process` as of delivery `seq`. Returns `true` if it was enqueued, otherwise -
     * `false`.
     */
-  def snapshotAsync(ref: ProcessRef.Unknown, process: Snapshotable, seq: Long): F[Boolean] =
-    snapshotManager.fold(effect.pure(false))(_.createAsync(ref, process, seq))
+  def snapshotAsync(
+      ref: ProcessRef.Unknown,
+      processVersion: Long,
+      process: Snapshotable,
+      seq: Long
+  ): F[Boolean] =
+    snapshotManager.fold(effect.pure(false))(_.createAsync(ref, processVersion, process, seq))
 
   /** Whether the delivery journal is recording. */
   val journalEnabled: Boolean = deliveryJournal.isDefined
@@ -161,7 +166,8 @@ class Context[F[_]](
     */
   def register(parent: ProcessRef.Unknown, child: Process[F, ?]): F[ProcessRef.Unknown] =
     effect.suspend {
-      if !processes.containsKey(parent) then
+      val parentState = processes.get(parent)
+      if parentState == null then
         effect.raiseError(UnknownProcessException(s"process cannot be registered because parent $parent doesn't exist"))
       else
         validateReplayConfiguration(child) >> effect.suspend {
@@ -173,7 +179,7 @@ class Context[F[_]](
                   throw new IllegalStateException(s"duplicated process. ref = ${child.ref}")
               }
               .flatMap { _ =>
-                recordRegistration(parent, child.ref)
+                recordRegistration(parentState.process, child.ref)
                   .handleErrorWith { error =>
                     effect.delay(processes.remove(child.ref, state)).flatMap(_ => effect.raiseError(error))
                   } >> effect.delay {
@@ -198,13 +204,13 @@ class Context[F[_]](
           )
         case Some(_) => effect.pure(())
 
-  private def recordRegistration(parent: ProcessRef.Unknown, child: ProcessRef.Unknown): F[Unit] =
+  private def recordRegistration(parent: Process[F, ?], child: ProcessRef.Unknown): F[Unit] =
     if replaying then effect.pure(())
     else
       deliveryJournal match
         case None    => effect.pure(())
         case Some(_) =>
-          effect.delay(Envelope(ProcessRef.SystemRef, Registered(child), parent)).flatMap { envelope =>
+          effect.delay(Envelope(ProcessRef.SystemRef, Registered(child), parent.ref)).flatMap { envelope =>
             encodeEvent(Registered(child), RegisteredEventCodec).flatMap { encoded =>
               admit(
                 JournalDraft(
@@ -213,6 +219,7 @@ class Context[F[_]](
                   envelope.receiver,
                   envelope.cause,
                   encoded,
+                  parent.version,
                   io.parapet.journal.JournalEntry.Kind.Registration
                 )
               )

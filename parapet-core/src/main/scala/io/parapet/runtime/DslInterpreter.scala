@@ -463,4 +463,4 @@ object DslInterpreter:
         }
       } yield new EffectFiber[F, A]:
         def join: F[Outcome[A]] = fiber.join
-        def cancel: F[Unit] = fiber.cancel >> effect.guarantee(onExit)(tracker.remove(id))
+        def cancel: F[Unit]     = fiber.cancel >> effect.guarantee(onExit)(tracker.remove(id))

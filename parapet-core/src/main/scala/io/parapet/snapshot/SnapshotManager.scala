@@ -38,11 +38,13 @@ final class SnapshotManager[F[_]] private (
 
   /** Captures `process`'s current state as a new snapshot of `ref` and stores it synchronously.
     *
+    * @param processVersion
+    *   the [[io.parapet.Process.version]] of `process`.
     * @param seq
     *   the `seq` of the last journaled delivery the state of `process` includes; `0` when it includes none.
     */
-  def create(ref: ProcessRef.Unknown, process: Snapshotable, seq: Long): F[Snapshot] =
-    build(ref, process, seq).flatMap(snapshot => storage.store(snapshot).as(snapshot))
+  def create(ref: ProcessRef.Unknown, processVersion: Long, process: Snapshotable, seq: Long): F[Snapshot] =
+    build(ref, processVersion, process, seq).flatMap(snapshot => storage.store(snapshot).as(snapshot))
 
   /** Captures `process`'s current state and enqueues it for the background worker to store. Returns as soon as it is
     * enqueued.
@@ -53,10 +55,10 @@ final class SnapshotManager[F[_]] private (
     * @return
     *   `true` if the snapshot was enqueued, `false` if it was dropped (queue full) or [[close]] has already run.
     */
-  def createAsync(ref: ProcessRef.Unknown, process: Snapshotable, seq: Long): F[Boolean] =
+  def createAsync(ref: ProcessRef.Unknown, processVersion: Long, process: Snapshotable, seq: Long): F[Boolean] =
     if closed.get() then effect.pure(false)
     else
-      build(ref, process, seq).flatMap { snapshot =>
+      build(ref, processVersion, process, seq).flatMap { snapshot =>
         queue.tryEnqueue(Item.Store(snapshot)).flatMap {
           case true  => effect.pure(true)
           case false =>
@@ -100,7 +102,7 @@ final class SnapshotManager[F[_]] private (
       case None           => effect.pure(None)
     }
 
-  private def build(ref: ProcessRef.Unknown, process: Snapshotable, seq: Long): F[Snapshot] =
+  private def build(ref: ProcessRef.Unknown, processVersion: Long, process: Snapshotable, seq: Long): F[Snapshot] =
     seededCounter(ref).map { counter =>
       requireNonDecreasingSeq(ref, seq)
       val id       = counter.incrementAndGet()
@@ -112,7 +114,7 @@ final class SnapshotManager[F[_]] private (
           parentId = parentId,
           seq = seq,
           createdAt = clock.currentTimeMillis,
-          schemaVersion = process.schemaVersion
+          processVersion = processVersion
         ),
         process.serialize()
       )

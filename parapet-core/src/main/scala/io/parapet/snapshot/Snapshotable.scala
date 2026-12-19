@@ -6,14 +6,11 @@ package io.parapet.snapshot
   */
 trait Snapshotable:
 
-  /** Version of the layout produced by [[serialize]].
-    */
-  def schemaVersion: Long = 1L
-
   /** Serializes the current state.
     */
   def serialize(): Array[Byte]
 
-  /** Restores state from the given snapshot.
+  /** Restores state from the given snapshot. It may have been taken at another [[io.parapet.Process.version]], which is
+    * in its metadata: an implementation must read every layout it still has snapshots of.
     */
   def restore(snapshot: Snapshot): Unit

@@ -5,7 +5,8 @@ import io.parapet.{Codec, CodecAvailability, ParConfig, Process, Replayable}
 import io.parapet.effect.ParIO
 import io.parapet.effect.ParIO.given
 import io.parapet.journal.{JournalConfig, JournalEntry, JournalStoreLocal}
-import io.parapet.snapshot.{Snapshot, SnapshotConfig, SnapshotStorageLocal, Snapshotable}
+import io.parapet.exceptions.RecoveryContractViolation
+import io.parapet.snapshot.{Snapshot, SnapshotConfig, SnapshotManager, SnapshotStorageLocal, Snapshotable}
 import io.parapet.testutils.EventStore
 import io.parapet.tests.intg.BasicParIOSpec
 import io.parapet.{Event, ProcessRef}
@@ -444,6 +445,83 @@ class RecoveryIntgSpec extends AnyFunSuite with BasicParIOSpec:
     counter2.count shouldBe 6L
   }
 
+  test("each journal entry holds the version of its receiver") {
+    val dir       = Files.createTempDirectory("recovery-entry-version")
+    val parentRef = ProcessRef[Event]("entry-version-parent")
+    val childRef  = ProcessRef[Event]("entry-version-child")
+    val config = ParConfig.default.copy(journal = JournalConfig(enabled = true, dataDir = dir.toString, batchSize = 1))
+
+    val store  = new EventStore[ParIO, Event]
+    val parent = new Parent(parentRef, childRef, store, version = 3L)
+    unsafeRun(store.await(1, createApp(ct.pure(Seq(parent, onStart(Spawn ~> parentRef))), config0 = config).run))
+
+    // The parent's Spawn, the registration of its child, and the child's Add.
+    readJournal(dir).map(entry => (entry.receiver, entry.kind, entry.processVersion)) shouldBe Vector(
+      (parentRef, JournalEntry.Kind.Event, 3L),
+      (parentRef, JournalEntry.Kind.Registration, 3L),
+      (childRef, JournalEntry.Kind.Event, 1L)
+    )
+  }
+
+  test("recovery fails before the handler runs when a delivery was recorded at another version") {
+    val dir    = Files.createTempDirectory("recovery-version-mismatch")
+    val ref    = ProcessRef[Event]("version-mismatch-counter")
+    val config = ParConfig.default.copy(journal = JournalConfig(enabled = true, dataDir = dir.toString, batchSize = 1))
+
+    val store1 = new EventStore[ParIO, Event]
+    val old    = new Counter(ref, store1, version = 2L)
+    unsafeRun(store1.await(1, createApp(ct.pure(Seq(old, onStart(Add(1) ~> ref))), config0 = config).run))
+    val Vector(recorded) = readJournal(dir): @unchecked
+
+    // An upgrade and a rollback are both a mismatch.
+    for version <- List(3L, 1L) do
+      val store   = new EventStore[ParIO, Event]
+      val counter = new Counter(ref, store, version = version)
+      val error   = intercept[RecoveryContractViolation] {
+        unsafeRun(store.await(1, createApp(ct.pure(Seq(counter, onStart(unit))), config0 = config).run))
+      }
+      error.process shouldBe ref
+      error.reason shouldBe
+        s"delivery ${recorded.seq} was recorded at version 2, but the process is at version $version"
+      counter.count shouldBe 0L
+
+    // The failed restarts left the journal as it was, so the version that recorded it still recovers.
+    val store2  = new EventStore[ParIO, Event]
+    val counter = new Counter(ref, store2, version = 2L)
+    unsafeRun(store2.await(1, createApp(ct.pure(Seq(counter, onStart(unit))), config0 = config).run))
+    counter.count shouldBe 1L
+  }
+
+  test("a process at a new version recovers from a snapshot that covers the deliveries of the old one") {
+    val dir     = Files.createTempDirectory("recovery-version-snapshot")
+    val ref     = ProcessRef[Event]("version-snapshot-counter")
+    val journal = ParConfig.default.copy(
+      journal = JournalConfig(enabled = true, dataDir = dir.resolve("journal").toString, batchSize = 1)
+    )
+    val snapshots = journal.copy(
+      snapshot = SnapshotConfig(enabled = true, dataDir = dir.resolve("snapshots").toString, maxEventsPerSnapshot = 1)
+    )
+
+    // Run 1: three Adds at version 1, and then a snapshot that covers all of them.
+    val store1   = new EventStore[ParIO, Event]
+    val counter1 = new SnapCounter(ref, store1)
+    val driver1  = onStart((1 to 3).map(i => Add(i) ~> ref).reduce(_ ++ _))
+    unsafeRun(store1.await(3, createApp(ct.pure(Seq(counter1, driver1)), config0 = journal).run))
+    val lastSeq = readJournal(dir.resolve("journal")).map(_.seq).max
+    val manager = SnapshotManager[ParIO](
+      new SnapshotStorageLocal[ParIO](SnapshotStorageLocal.Config(dir.resolve("snapshots")))
+    ).unsafeRunSync()
+    manager.create(ref, counter1.version, counter1, lastSeq).unsafeRunSync()
+    manager.close.unsafeRunSync()
+
+    // Run 2: version 2 restores the snapshot of version 1, and replays nothing.
+    val store2   = new EventStore[ParIO, Event]
+    val counter2 = new SnapCounter(ref, store2, recordStart = true, version = 2L)
+    unsafeRun(store2.await(1, createApp(ct.pure(Seq(counter2, onStart(unit))), config0 = snapshots).run))
+    store2.get(ref) shouldBe Seq(StartedWith(6L))
+    counter2.restoredVersion shouldBe Some(1L)
+  }
+
 object RecoveryIntgSpec:
 
   /** With this limit every entry seals the one before it, so each sealed segment holds one entry. */
@@ -525,7 +603,8 @@ object RecoveryIntgSpec:
       childRef: ProcessRef[Event],
       store: EventStore[ParIO, Event],
       recordChildStart: Boolean = false,
-      recordChildInitialize: Boolean = false
+      recordChildInitialize: Boolean = false,
+      override val version: Long = 1L
   )(using CodecAvailability[Spawn.type])
       extends Process[ParIO, Spawn.type]
       with Replayable:
@@ -542,7 +621,8 @@ object RecoveryIntgSpec:
       override val ref: ProcessRef[Event],
       store: EventStore[ParIO, Event],
       recordStart: Boolean = false,
-      recordInitialize: Boolean = false
+      recordInitialize: Boolean = false,
+      override val version: Long = 1L
   )(using CodecAvailability[Add])
       extends Process[ParIO, Add]
       with Replayable:
@@ -573,7 +653,8 @@ object RecoveryIntgSpec:
       store: EventStore[ParIO, Event],
       recordAcked: Boolean = true,
       recordStart: Boolean = false,
-      recordRestored: Boolean = false
+      recordRestored: Boolean = false,
+      override val version: Long = 1L
   )(using CodecAvailability[Add])
       extends Process[ParIO, Add]
       with Replayable
@@ -581,10 +662,13 @@ object RecoveryIntgSpec:
 
     import dsl.*
 
-    @volatile var count: Long = 0
+    @volatile var count: Long                   = 0
+    @volatile var restoredVersion: Option[Long] = None
 
     def serialize(): Array[Byte]          = ByteBuffer.allocate(8).putLong(count).array()
-    def restore(snapshot: Snapshot): Unit = count = ByteBuffer.wrap(snapshot.data).getLong
+    def restore(snapshot: Snapshot): Unit =
+      restoredVersion = Some(snapshot.metadata.processVersion)
+      count = ByteBuffer.wrap(snapshot.data).getLong
 
     def handle: Receive =
       case Initialize => unit

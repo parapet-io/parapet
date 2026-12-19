@@ -193,7 +193,8 @@ object DeliveryJournalBench:
               fixture.sender,
               fixture.receiver,
               0L,
-              PayloadCodec.encode(fixture.payload).get
+              PayloadCodec.encode(fixture.payload).get,
+              processVersion = 1L
             )
           ).flatMap { draft =>
             fixture.admitter.admit(draft).flatMap { _ =>

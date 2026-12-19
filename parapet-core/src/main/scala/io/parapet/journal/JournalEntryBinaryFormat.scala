@@ -8,8 +8,6 @@ import java.util.zip.CRC32
 
 /** The on-disk byte layout of a [[JournalEntry]].
   *
-  * Writes and reads format 3. Earlier schema-bearing entry formats require explicit migration.
-  *
   * Layout:
   * {{{
   * [magic "PJRN": Int][format version: Short]
@@ -20,6 +18,7 @@ import java.util.zip.CRC32
   *           [sender length: Int][sender bytes]
   *           [receiver length: Int][receiver bytes]
   *           [cause: Long]
+  *           [process version: Long]
   *           [record kind: Int]
   *           [event length: Int][event bytes]
   * }}}
@@ -30,7 +29,7 @@ object JournalEntryBinaryFormat:
   final class CorruptEntryException(message: String) extends RuntimeException(message)
 
   private val Magic: Int           = 0x504a524e // "PJRN"
-  private val FormatVersion: Short = 3
+  private val FormatVersion: Short = 1
 
   private val MagicSize    = java.lang.Integer.BYTES
   private val VersionSize  = java.lang.Short.BYTES
@@ -85,7 +84,7 @@ object JournalEntryBinaryFormat:
     val receiver = entry.receiver.value.getBytes(UTF_8)
     val buf      = ByteBuffer.allocate(
       LongSize + LongSize + (IntSize + sender.length) + (IntSize + receiver.length) + LongSize +
-        IntSize + (IntSize + entry.event.length)
+        LongSize + IntSize + (IntSize + entry.event.length)
     )
     buf.putLong(entry.seq)
     buf.putLong(entry.id)
@@ -94,6 +93,7 @@ object JournalEntryBinaryFormat:
     buf.putInt(receiver.length)
     buf.put(receiver)
     buf.putLong(entry.cause)
+    buf.putLong(entry.processVersion)
     buf.putInt(entry.kind.id)
     buf.putInt(entry.event.length)
     buf.put(entry.event)
@@ -106,11 +106,12 @@ object JournalEntryBinaryFormat:
     val sender   = readRef(readBytes(buf, "sender"), "sender")
     val receiver = readRef(readBytes(buf, "receiver"), "receiver")
     val cause    = readLong(buf, "cause")
+    val version  = readLong(buf, "process version")
     val kindId   = readInt(buf, "kind")
     check(kindId == 0 || kindId == 1, s"unknown journal entry kind: $kindId")
     val event = readBytes(buf, "event")
     check(!buf.hasRemaining, "trailing bytes in payload")
-    JournalEntry(seq, id, sender, receiver, cause, event, JournalEntry.Kind.fromId(kindId))
+    JournalEntry(seq, id, sender, receiver, cause, event, version, JournalEntry.Kind.fromId(kindId))
 
   private def readRef(bytes: Array[Byte], name: String): ProcessRef.Unknown =
     check(bytes.nonEmpty, s"empty $name ref")
