@@ -45,8 +45,9 @@ class SnapshotManagerIntgSpec extends AnyFunSuite:
     val dir = Files.createTempDirectory("snap-mgr-intg")
     val mgr = SnapshotManager[ParIO](storage(dir), new Clock.Mock(1234.millis)).run()
     try
-      val snapshot = mgr.create(refA, new Stateful("hello"), seq = 42L).run()
+      val snapshot = mgr.create(refA, processVersion = 3L, new Stateful("hello"), seq = 42L).run()
       snapshot.metadata.processRef shouldBe refA
+      snapshot.metadata.processVersion shouldBe 3L
       snapshot.metadata.seq shouldBe 42L
       snapshot.metadata.createdAt shouldBe 1234L
       storage(dir).read(refA, snapshot.metadata.id).run().map(_.metadata) shouldBe Some(snapshot.metadata)
@@ -56,22 +57,22 @@ class SnapshotManagerIntgSpec extends AnyFunSuite:
   test("ids are per process and continue after what storage already holds across a restart") {
     val dir = Files.createTempDirectory("snap-mgr-intg")
     withManager(dir) { (_, first) =>
-      first.create(refA, new Stateful("a"), 1L).run().metadata.id shouldBe 1L
-      first.create(refA, new Stateful("b"), 2L).run().metadata.id shouldBe 2L
-      first.create(refB, new Stateful("c"), 3L).run().metadata.id shouldBe 1L // independent chain
+      first.create(refA, 1L, new Stateful("a"), 1L).run().metadata.id shouldBe 1L
+      first.create(refA, 1L, new Stateful("b"), 2L).run().metadata.id shouldBe 2L
+      first.create(refB, 1L, new Stateful("c"), 3L).run().metadata.id shouldBe 1L // independent chain
     }
     withManager(dir) { (_, second) => // "restart": fresh manager, same storage
-      second.create(refA, new Stateful("d"), 4L).run().metadata.id shouldBe 3L
-      second.create(refB, new Stateful("e"), 5L).run().metadata.id shouldBe 2L
+      second.create(refA, 1L, new Stateful("d"), 4L).run().metadata.id shouldBe 3L
+      second.create(refB, 1L, new Stateful("e"), 5L).run().metadata.id shouldBe 2L
     }
   }
 
   test("lineage: parentId chains; restoring an older snapshot forks without reusing ids") {
     withManager() { (_, manager) =>
       val process = new Stateful("v1")
-      val s1      = manager.create(refA, process, 10L).run()
+      val s1      = manager.create(refA, 1L, process, 10L).run()
       process.state = "v2"
-      val s2 = manager.create(refA, process, 20L).run()
+      val s2 = manager.create(refA, 1L, process, 20L).run()
 
       s1.metadata.parentId shouldBe 0L
       s2.metadata.parentId shouldBe s1.metadata.id
@@ -80,7 +81,7 @@ class SnapshotManagerIntgSpec extends AnyFunSuite:
       process.state shouldBe "v1"
 
       process.state = "v1-fork"
-      val s3 = manager.create(refA, process, 25L).run()
+      val s3 = manager.create(refA, 1L, process, 25L).run()
       s3.metadata.parentId shouldBe s1.metadata.id // forked from s1
       s3.metadata.id should be > s2.metadata.id    // does not reuse s2's id
     }
@@ -88,7 +89,7 @@ class SnapshotManagerIntgSpec extends AnyFunSuite:
 
   test("createAsync followed by close stores every enqueued snapshot") {
     withManager() { (dir, manager) =>
-      (1 to 20).foreach(i => manager.createAsync(refA, new Stateful(s"s$i"), i.toLong).run())
+      (1 to 20).foreach(i => manager.createAsync(refA, 1L, new Stateful(s"s$i"), i.toLong).run())
       manager.close.run() // flushes the queue, then stops the worker
 
       // close guarantees the backlog is on disk: the latest snapshot reflects the last createAsync
@@ -100,23 +101,23 @@ class SnapshotManagerIntgSpec extends AnyFunSuite:
 
   test("create fails on a seq lower than the previous snapshot's, and accepts an equal one") {
     withManager() { (_, manager) =>
-      manager.create(refA, new Stateful("a"), 10L).run()
+      manager.create(refA, 1L, new Stateful("a"), 10L).run()
 
-      assertThrows[IllegalStateException](manager.create(refA, new Stateful("b"), 5L).run()) // seq < previous
+      assertThrows[IllegalStateException](manager.create(refA, 1L, new Stateful("b"), 5L).run()) // seq < previous
 
       // the failed call burned no id. An equal seq is a newer state that covers the same journal entries.
-      manager.create(refA, new Stateful("c"), 10L).run().metadata.id shouldBe 2L
-      manager.create(refA, new Stateful("d"), 11L).run().metadata.id shouldBe 3L
+      manager.create(refA, 1L, new Stateful("c"), 10L).run().metadata.id shouldBe 2L
+      manager.create(refA, 1L, new Stateful("d"), 11L).run().metadata.id shouldBe 3L
     }
   }
 
   test("createAsync after close is a no-op") {
     val dir     = Files.createTempDirectory("snap-mgr-intg")
     val manager = SnapshotManager[ParIO](storage(dir), Clock()).run()
-    manager.create(refA, new Stateful("before"), 1L).run()
+    manager.create(refA, 1L, new Stateful("before"), 1L).run()
     manager.close.run()
 
-    manager.createAsync(refA, new Stateful("after"), 2L).run() // dropped, worker stopped
+    manager.createAsync(refA, 1L, new Stateful("after"), 2L).run() // dropped, worker stopped
 
     storage(dir).latest(refA).run().map(_.metadata.id) shouldBe Some(1L)
   }

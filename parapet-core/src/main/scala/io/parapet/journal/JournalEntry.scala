@@ -4,7 +4,9 @@ import io.parapet.{Codec, ProcessRef}
 import java.nio.ByteBuffer
 import scala.util.Try
 
-/** A recorded delivery. Application codecs own the entire event payload, including any version information. */
+/** A recorded delivery. Application codecs own the entire event payload, including any version information about it.
+  * `processVersion` is the [[io.parapet.Process.version]] of the receiver when the delivery was recorded.
+  */
 final case class JournalEntry(
     seq: Long,
     id: Long,
@@ -12,6 +14,7 @@ final case class JournalEntry(
     receiver: ProcessRef.Unknown,
     cause: Long,
     event: Array[Byte],
+    processVersion: Long,
     kind: JournalEntry.Kind = JournalEntry.Kind.Event
 ) derives Codec
 

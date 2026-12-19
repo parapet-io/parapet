@@ -84,6 +84,7 @@ object DeliveryJournal:
               draft.receiver,
               draft.cause,
               draft.event,
+              draft.processVersion,
               draft.kind
             )
           }

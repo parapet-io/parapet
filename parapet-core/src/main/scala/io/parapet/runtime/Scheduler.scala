@@ -487,7 +487,7 @@ object Scheduler:
               )
             )
           )(codec =>
-            journalAdmit(envelope, codec).flatMap { seq =>
+            journalAdmit(envelope, codec, processState.process.version).flatMap { seq =>
               effect.delay(if (snapEnabled) processState.checkpoints.onDelivered(seq)) >>
                 effect.pure(Recording.Branch(EffectKey(seq, Nil)))
             }
@@ -495,7 +495,7 @@ object Scheduler:
         else if (snapEnabled) effect.delay(processState.checkpoints.onDelivered()) >> effect.pure(Off)
         else effect.pure(Off)
 
-      private def journalAdmit[A <: Event](envelope: Envelope, codec: Codec[A]): F[Long] =
+      private def journalAdmit[A <: Event](envelope: Envelope, codec: Codec[A], processVersion: Long): F[Long] =
         // onConsume checked that the receiver handles this non-system event. The cast reconnects that fact after the
         // receiver's input type was erased by the runtime process registry.
         context.encodeEvent(envelope.event.asInstanceOf[A], codec).flatMap { encoded =>
@@ -505,7 +505,8 @@ object Scheduler:
               envelope.sender,
               envelope.receiver,
               envelope.cause,
-              encoded
+              encoded,
+              processVersion
             )
           )
         }
@@ -530,6 +531,7 @@ object Scheduler:
             context
               .snapshotAsync(
                 processState.process.ref,
+                processState.process.version,
                 processState.process.asInstanceOf[Snapshotable],
                 tracker.lastDeliveredSeq
               )

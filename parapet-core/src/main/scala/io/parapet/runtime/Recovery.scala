@@ -4,6 +4,7 @@ import io.parapet.Event.{Initialize, Registered, Restored}
 import io.parapet.effect.Effect
 import io.parapet.effect.Monad.*
 import io.parapet.effect.Outcome
+import io.parapet.exceptions.RecoveryContractViolation
 import io.parapet.journal.effect.EffectKey
 import io.parapet.journal.{JournalEntry, RegisteredEventCodec}
 import io.parapet.runtime.DslInterpreter.Interpreter
@@ -149,7 +150,6 @@ final class Recovery[F[_]](context: Context[F], interpreter: Interpreter[F])(usi
           new IllegalStateException(s"replay: no process for receiver ${entry.receiver} at seq ${entry.seq}")
         )
 
-  /** Re-delivers one recorded entry without applying snapshot-boundary filtering. */
   private def replayDeliver(entry: JournalEntry): F[Unit] =
     context.getProcessState(entry.receiver) match
       case None        => effect.raiseError(new IllegalStateException(s"replay: no process for ref=${entry.receiver}"))
@@ -162,6 +162,14 @@ final class Recovery[F[_]](context: Context[F], interpreter: Interpreter[F])(usi
           effect.raiseError(
             new IllegalStateException(
               s"replay: receiver ${entry.receiver} is not replayable for entry ${entry.seq}"
+            )
+          )
+        else if entry.processVersion != state.process.version then
+          effect.raiseError(
+            RecoveryContractViolation(
+              entry.receiver,
+              s"delivery ${entry.seq} was recorded at version ${entry.processVersion}, " +
+                s"but the process is at version ${state.process.version}"
             )
           )
         else

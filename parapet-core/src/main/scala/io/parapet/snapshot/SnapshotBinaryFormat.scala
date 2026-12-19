@@ -18,8 +18,8 @@ import java.util.zip.CRC32
   * [data length: Int][data][crc32(data): Int]
   * }}}
   *
-  * `format version` is the layout version (this format); it is distinct from [[Snapshot.Metadata.schemaVersion]], which
-  * versions the process's serialized state.
+  * `format version` is the layout version (this format); it is distinct from [[Snapshot.Metadata.processVersion]], the
+  * version of the process that serialized the state.
   */
 object SnapshotBinaryFormat:
 
@@ -35,7 +35,7 @@ object SnapshotBinaryFormat:
   private val ChecksumSize       = java.lang.Integer.BYTES
   private val LongSize           = java.lang.Long.BYTES
   private val HeaderSize         = MagicSize + VersionSize
-  private val MetadataLongFields = 5 // id, parentId, seq, createdAt, schemaVersion
+  private val MetadataLongFields = 5 // id, parentId, seq, createdAt, processVersion
 
   /** Encodes `snapshot` to a self-contained blob. */
   def encode(snapshot: Snapshot): Array[Byte] =
@@ -97,7 +97,7 @@ object SnapshotBinaryFormat:
     buf.putLong(metadata.parentId)
     buf.putLong(metadata.seq)
     buf.putLong(metadata.createdAt)
-    buf.putLong(metadata.schemaVersion)
+    buf.putLong(metadata.processVersion)
     buf.array()
 
   private def decodeMetadata(bytes: Array[Byte]): Snapshot.Metadata =
@@ -111,7 +111,7 @@ object SnapshotBinaryFormat:
       parentId = buf.getLong(),
       seq = buf.getLong(),
       createdAt = buf.getLong(),
-      schemaVersion = buf.getLong()
+      processVersion = buf.getLong()
     )
 
   /** On-disk size of one `[length][payload][crc32]` section. */

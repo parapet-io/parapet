@@ -17,7 +17,7 @@ class SnapshotStorageLocalSpec extends AnyFunSuite:
 
   private def snapshot(id: Long, parentId: Long = 0L, seq: Long = 0L, createdAt: Long = 0L, state: String = "state") =
     Snapshot(
-      Snapshot.Metadata(ref, id = id, parentId = parentId, seq = seq, createdAt = createdAt, schemaVersion = 1L),
+      Snapshot.Metadata(ref, id = id, parentId = parentId, seq = seq, createdAt = createdAt, processVersion = 1L),
       state.getBytes(UTF_8)
     )
 

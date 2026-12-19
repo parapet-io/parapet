@@ -64,6 +64,15 @@ trait Process[F[_], In <: Event](using codecAvailability: CodecAvailability[In])
     */
   val bufferSize: Int = -1
 
+  /** Version of this process's code. Increase it when the process would handle an already recorded event differently,
+    * or when the layout produced by [[io.parapet.snapshot.Snapshotable.serialize]] changes.
+    *
+    * Recovery fails when it has to replay a delivery recorded at another version. Deliveries covered by a snapshot are
+    * not replayed, so a process can be upgraded once a snapshot covers all of them. Restoring a snapshot taken at
+    * another version is up to [[io.parapet.snapshot.Snapshotable.restore]].
+    */
+  val version: Long = 1L
+
   private var currentHandler: Option[Receive] = None
   private val contextRef                      = AtomicReference[Context[F]]()
   private val askIds                          = AtomicLong()

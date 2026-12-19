@@ -14,6 +14,8 @@ import io.parapet.ProcessRef
   *   id of the envelope that caused this delivery (`0` for none)
   * @param event
   *   the opaque payload produced by the application codec
+  * @param processVersion
+  *   the [[io.parapet.Process.version]] of `receiver`
   */
 final private[parapet] case class JournalDraft(
     id: Long,
@@ -21,5 +23,6 @@ final private[parapet] case class JournalDraft(
     receiver: ProcessRef.Unknown,
     cause: Long,
     event: Array[Byte],
+    processVersion: Long,
     kind: JournalEntry.Kind = JournalEntry.Kind.Event
 )

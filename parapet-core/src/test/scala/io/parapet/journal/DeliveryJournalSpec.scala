@@ -16,7 +16,7 @@ class DeliveryJournalSpec extends AnyFunSuite:
   private val ref = ProcessRef[Event]("a")
 
   private def draft(id: Long): JournalDraft =
-    JournalDraft(id, ref, ref, 0L, Array[Byte](id.toByte))
+    JournalDraft(id, ref, ref, 0L, Array[Byte](id.toByte), processVersion = 1L)
 
   private def names(dir: Path): Vector[String] =
     val listing = Files.list(dir)
