@@ -99,9 +99,6 @@ object DslInterpreter:
       def same(next: Scope): ([x] =>> FlowOp[F, x]) ~> F =
         interpretIn(sender, processState, next, recording, counter, fiberTracker)
 
-      def same1(fiberTracker: FiberTracker[F]): ([x] =>> FlowOp[F, x]) ~> F =
-        interpretIn(sender, processState, scope, Recording.Off, counter, fiberTracker)
-
       // A body that records nothing. Nothing under Off takes a number, so the counter is never read.
       def off(fiberTracker: FiberTracker[F]): ([x] =>> FlowOp[F, x]) ~> F =
         interpretIn(sender, processState, scope, Recording.Off, counter, fiberTracker)
@@ -168,43 +165,23 @@ object DslInterpreter:
                   codec match
                     case None        => refuse("fork has no codec for its value, so its end cannot be recorded")
                     case Some(codec) =>
-
-                      if (context.replaying) {
-                        for {
-                          key <- effect.delay(nextKey(prefix, counter, PathSegment.Kind.Fork))
-                          f   <- replayFork(
-                            processState.process.ref,
-                            key,
-                            codec,
-                            () =>
-                              trackBackground(
-                                fiberTracker,
-                                body
-                                  .foldMap(same1(childFiberTracker))
-                                  .flatMap(a => childFiberTracker.waitForCompletion.as(a)),
-                                childFiberTracker.close
-                              ).map(fiber => Fiber.RuntimeFiber(fiber).asInstanceOf[A])
-                          )
-                        } yield f
-
-                      } else {
-                        for
-                          // The parent takes the number before the body starts, so the body's prefix does not depend
-                          // on which fiber runs first.
-                          key   <- effect.delay(nextKey(prefix, counter, PathSegment.Kind.Fork))
-                          fiber <- trackBackground(
-                            fiberTracker,
-                            body
-                              .foldMap(branch(key, childFiberTracker))
-                              .flatMap(a => childFiberTracker.waitForCompletion.as(a)),
-                            childFiberTracker.close
-                          )
-                        yield Fiber
-                          .RuntimeFiber(
-                            recordedFork(processState.process.ref, key, codec.asInstanceOf[Codec[Any]], fiber)
-                          )
-                          .asInstanceOf[A]
-
+                      // The parent takes the number before the body starts, so the body's prefix does not depend on
+                      // which fiber runs first.
+                      effect.delay(nextKey(prefix, counter, PathSegment.Kind.Fork)).flatMap { key =>
+                        val run: F[Fiber[F, Any]] = recordedFork(
+                          processState.process.ref,
+                          key,
+                          codec.asInstanceOf[Codec[Any]],
+                          body
+                            .foldMap(branch(key, childFiberTracker))
+                            .flatMap(a => childFiberTracker.waitForCompletion.as(a))
+                        )(trackBackground(fiberTracker, _, childFiberTracker.close))
+                          .map(fiber => Fiber.RuntimeFiber(fiber))
+                        val fork =
+                          if context.replaying then
+                            replayFork(processState.process.ref, key, codec.asInstanceOf[Codec[Any]], () => run)
+                          else run
+                        fork.map(_.asInstanceOf[A])
                       }
 
                 case Recording.Off =>
@@ -231,7 +208,12 @@ object DslInterpreter:
                       effect
                         .delay(nextKey(prefix, counter, PathSegment.Kind.Suspend))
                         .flatMap(key =>
-                          replayEffect(processState.process.ref, key, codec, () => effect.suspend(thunk()))
+                          replayEffect(
+                            processState.process.ref,
+                            key,
+                            codec,
+                            () => record(processState.process.ref, () => key, _ => thunk(), codec)
+                          )
                         )
                     )
                   } else
@@ -359,6 +341,9 @@ object DslInterpreter:
                 .asInstanceOf[DslF[F, A]]
                 .foldMap(same(f(scope)))
 
+    /** Replays the fork at `key`: a handle that returns its recorded end, without running its body, or, when the end is
+      * missing and the policy is [[EffectReplayPolicy.Execute]], `fallback`.
+      */
     private def replayFork[A](
         processRef: ProcessRef.Unknown,
         key: EffectKey,
@@ -373,19 +358,17 @@ object DslInterpreter:
               effect.delay(PureFiber(Failed(RecordedEffectException.toException(data))))
             case EffectOutcome.Cancelled() => effect.delay(PureFiber(Canceled()))
           }
-        case None =>
-          context.config.journal.effectReplayPolicy match {
-            case EffectReplayPolicy.Execute  => fallback()
-            case EffectReplayPolicy.FailFast =>
-              effect.raiseError(RecoveryContractViolation(processRef, s"missing outcome for key=$key"))
-          }
+        case None => replayMissing(processRef, key, fallback)
       }
 
+    /** Replays the operation at `key`: its recorded outcome, or, when it is missing and the policy is
+      * [[EffectReplayPolicy.Execute]], `execute`.
+      */
     private def replayEffect[A](
         processRef: ProcessRef.Unknown,
         key: EffectKey,
         codec: Codec[A],
-        fallback: () => F[A]
+        execute: () => F[A]
     ): F[A] =
       context.effectJournal.get.getOutcome(processRef, key).flatMap {
         case Some(outcome) =>
@@ -394,12 +377,27 @@ object DslInterpreter:
             case EffectOutcome.Failure(data)   => effect.raiseError(RecordedEffectException.toException(data))
             case EffectOutcome.Cancelled()     => effect.canceled.asInstanceOf[F[A]]
           }
-        case None =>
-          context.config.journal.effectReplayPolicy match {
-            case EffectReplayPolicy.Execute  => fallback()
-            case EffectReplayPolicy.FailFast =>
-              effect.raiseError(RecoveryContractViolation(processRef, s"missing outcome for key=$key"))
+        case None => replayMissing(processRef, key, execute)
+      }
+
+    // The policy for an operation that has no recorded outcome.
+    private def replayMissing[A](processRef: ProcessRef.Unknown, key: EffectKey, execute: () => F[A]): F[A] =
+      context.config.journal.effectReplayPolicy match {
+        // A crash loses only the end of a log. With a later delivery recorded, nothing was lost here: live, the
+        // handler did not reach this operation. Its code has changed, or it is not deterministic.
+        case EffectReplayPolicy.Execute =>
+          context.effectJournal.get.hasRecordsAfter(processRef, key.deliverySeq).flatMap {
+            case false => execute()
+            case true  =>
+              effect.raiseError(
+                RecoveryContractViolation(
+                  processRef,
+                  s"missing outcome for key=$key, but later deliveries are recorded: the handler does not match its log"
+                )
+              )
           }
+        case EffectReplayPolicy.FailFast =>
+          effect.raiseError(RecoveryContractViolation(processRef, s"missing outcome for key=$key"))
       }
 
     /** Runs a recorded `suspend` live. It takes the branch's next number, runs the effect, admits the outcome to the
@@ -470,24 +468,22 @@ object DslInterpreter:
     private def nextKey(prefix: EffectKey, counter: AtomicInteger, kind: PathSegment.Kind): EffectKey =
       EffectKey(prefix.deliverySeq, prefix.path :+ PathSegment(counter.incrementAndGet(), kind))
 
-    // The fork running on `fiber`, with its outcome recorded at `key` by the first of `join` and `cancel` to see it.
-    // Both wait for the fiber to end, so the record is the outcome `join` returns. A fork nobody joins or cancels
-    // records no outcome.
-    private def recordedFork(
-        process: ProcessRef.Unknown,
-        key: EffectKey,
-        codec: Codec[Any],
-        fiber: EffectFiber[F, Any]
-    ): EffectFiber[F, Any] =
+    /** Starts `body` as a fork and records how it ended at `key`, once: the body does it when it ends, joined or not,
+      * and the handle does it for a fork cancelled before its body started. `join` returns the recorded end.
+      */
+    private def recordedFork(process: ProcessRef.Unknown, key: EffectKey, codec: Codec[Any], body: F[Any])(
+        start: F[Outcome[Any]] => F[EffectFiber[F, Outcome[Any]]]
+    ): F[EffectFiber[F, Any]] =
       val end = new AtomicReference[Option[Outcome[Any]]](None)
 
-      // Records `outcome` unless it is recorded already, and returns it as live `join` returns it.
+      // Records `outcome` unless an end is recorded already, and returns the recorded one.
       def record(outcome: Outcome[Any]): F[Outcome[Any]] =
         val recorded: F[(EffectEntry, Outcome[Any])] = outcome match
-          case Outcome.Canceled()       => effect.pure((EffectEntry(key, EffectOutcome.Cancelled()), outcome))
-          case Outcome.Succeeded(value) => entryOfSuccess(process, key, value, codec).map((_, outcome))
-          case Outcome.Failed(error)    =>
-            entryOfError(process, key, error).map((_, Outcome.Failed(recordedException(error))))
+          case Canceled()       => effect.pure((EffectEntry(key, EffectOutcome.Cancelled()), outcome))
+          case Succeeded(value) => entryOfSuccess(process, key, value, codec).map((_, outcome))
+          case Failed(violation: RecoveryContractViolation) => effect.raiseError(violation)
+          case Failed(error)                                =>
+            entryOfError(process, key, error).map((_, Failed(recordedException(error))))
         recorded.flatMap { (entry, live) =>
           effect.delay(end.compareAndExchange(None, Some(live))).flatMap {
             case None           => context.admitEffect(process, entry).map(_ => live)
@@ -495,9 +491,26 @@ object DslInterpreter:
           }
         }
 
-      new EffectFiber[F, Any]:
-        def join: F[Outcome[Any]] = fiber.join.flatMap(record)
-        def cancel: F[Unit]       = fiber.cancel >> join.void
+      val recording = effect.uncancellable { poll =>
+        effect
+          .onCancel(poll(attempt(body)))(record(Canceled()).void)
+          .flatMap(result => record(result.fold(Failed(_), Succeeded(_))))
+          // Without a join nobody else sees it, and the next start finds the outcome missing.
+          .handleErrorWith(error =>
+            effect.delay(logger.error(s"fork $key of process $process ended without a record", error)) >>
+              effect.raiseError(error)
+          )
+      }
+
+      start(recording).map { fiber =>
+        new EffectFiber[F, Any]:
+          def join: F[Outcome[Any]] = fiber.join.flatMap {
+            case Succeeded(outcome) => effect.pure(outcome)
+            case Canceled()         => record(Canceled())
+            case Failed(error)      => effect.raiseError(error)
+          }
+          def cancel: F[Unit] = fiber.cancel >> join.void
+      }
 
     // The handle of a background job at replay, where the job is not started: its cancel does nothing.
     private val NotStarted: Cancellable[F] = new Cancellable[F]:
