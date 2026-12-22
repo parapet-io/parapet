@@ -375,8 +375,9 @@ object Dsl:
       * never ends keeps the process from its next event; work that should outlive the event is [[background]].
       *
       * In a replayable process with the journal on, the operations inside the fork are recorded under its own key, and
-      * the first of `join` and `cancel` records how the fork ended there, with its value encoded with `codec`. Without
-      * a codec the fork fails with [[io.parapet.exceptions.RecoveryContractViolation]].
+      * so is how it ended, joined or not, with its value encoded with `codec`. Without a codec the fork fails with
+      * [[io.parapet.exceptions.RecoveryContractViolation]]. Replay returns the recorded end and does not run the fork
+      * again, so the fork must not change the state of its process.
       *
       * Example:
       *
@@ -436,6 +437,11 @@ object Dsl:
         }
 
     /** Runs `first` and `second` concurrently and returns whichever wins. The loser is cancelled.
+      *
+      * In a replayable process with the journal on, the outcome of the race is recorded, its value encoded with
+      * `codecA` or `codecB`. Without a codec the race fails with [[io.parapet.exceptions.RecoveryContractViolation]].
+      * Replay returns the recorded outcome and does not run the sides again, so they must not change the state of the
+      * process: the handler does it with the result.
       *
       * Example:
       *
