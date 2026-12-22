@@ -208,9 +208,9 @@ final class EffectStore[F[_]](config: JournalConfig, clock: Clock = Clock())(usi
     else Option.empty
 
   class EffectOutcomes(log: EffectLog) {
-    private val outcomes: mutable.Map[EffectKey, EffectOutcome] = mutable.Map.empty
+    private val outcomes: mutable.Map[EffectKey, EffectOutcome]           = mutable.Map.empty
     private val segments: ListBuffer[(SeqRange, () => List[EffectEntry])] = ListBuffer.empty
-    var lastSeq                                                   = -1L
+    var lastSeq                                                           = -1L
 
     {
       log.readFooters().foreach { (path, footer) =>
