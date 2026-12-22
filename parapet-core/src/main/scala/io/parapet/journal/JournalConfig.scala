@@ -14,10 +14,12 @@ enum JournalDurability:
   case ProcessCrash
 
 enum EffectReplayPolicy:
-  /** If there is no recorded outcome for a key => execute effect */
+  /** If there is no recorded outcome for a key => execute effect and record its outcome. If the process has records of
+    * later deliveries, the outcome was not lost in a crash => throw RecoveryContractViolation
+    */
   case Execute
 
-  /** If there is no recorded outcome for a key => throw RecordedEffectException */
+  /** If there is no recorded outcome for a key => throw RecoveryContractViolation */
   case FailFast
 
 /** Tuning for [[DeliveryJournal]] and [[effect.EffectJournal]], which share every setting.
