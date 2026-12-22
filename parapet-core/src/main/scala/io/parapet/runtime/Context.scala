@@ -4,12 +4,12 @@ import io.parapet.Event.{Initialize, Registered, Start}
 import io.parapet.effect.Monad.*
 import io.parapet.effect.Queue.ChannelType
 import io.parapet.effect.*
-import io.parapet.exceptions.UnknownProcessException
+import io.parapet.exceptions.{RecoveryContractViolation, UnknownProcessException}
 import io.parapet.journal.*
 import io.parapet.journal.effect.{EffectEntry, EffectJournal, EffectStore}
 import io.parapet.runtime.Context.*
 import io.parapet.runtime.DslInterpreter.Interpreter
-import io.parapet.runtime.Scheduler.{Deliver, SubmissionResult, Task, TaskQueue}
+import io.parapet.runtime.Scheduler.{Deliver, Ok, SubmissionResult, Task, TaskQueue}
 import io.parapet.snapshot.{SnapshotManager, SnapshotStorage, Snapshotable}
 import io.parapet.{Codec, Event, ParConfig, Process, ProcessRef, Replayable}
 
@@ -17,7 +17,6 @@ import java.util.concurrent.atomic.{AtomicBoolean, AtomicReference}
 import scala.collection.mutable.ListBuffer
 import scala.jdk.CollectionConverters.*
 import scala.util.{Failure, Success}
-
 import java.util.concurrent.ConcurrentHashMap
 
 /** The runtime state for a single parapet application: registry of running processes, supervision graph, event log, and
@@ -93,12 +92,19 @@ class Context[F[_]](
     deliveryJournal.fold(effect.raiseError[Long](new IllegalStateException("journal is not enabled")))(_.admit(draft))
 
   /** Admits a recorded effect outcome of `process` to the effect journal. Only valid when journalling is on (the caller
-    * reaches this only for an operation recorded under a journaled delivery).
+    * reaches this only for an operation recorded under a journaled delivery). At replay a failure to record it is a
+    * [[RecoveryContractViolation]], so recovery does not take it for a failure of the handler.
     */
   private[parapet] def admitEffect(process: ProcessRef.Unknown, entry: EffectEntry): F[Unit] =
-    effectJournal.fold(effect.raiseError[Unit](new IllegalStateException("journal is not enabled")))(
-      _.admit(process, entry)
-    )
+    effectJournal
+      .fold(effect.raiseError[Unit](new IllegalStateException("journal is not enabled")))(_.admit(process, entry))
+      .handleErrorWith {
+        case error if replaying =>
+          effect.raiseError(
+            RecoveryContractViolation(process, s"the outcome of ${entry.key} cannot be recorded: $error", Some(error))
+          )
+        case error => effect.raiseError(error)
+      }
 
   /** The largest encoded effect record the effect journal accepts. */
   private[parapet] def maxEffectEntryBytes: Int = config.journal.maxEntryBytes
@@ -125,6 +131,7 @@ class Context[F[_]](
   private val processes = java.util.concurrent.ConcurrentHashMap[ProcessRef.Unknown, ProcessState[F]]()
   private val graph     = java.util.concurrent.ConcurrentHashMap[ProcessRef.Unknown, ListBuffer[ProcessRef.Unknown]]()
   private val parents   = java.util.concurrent.ConcurrentHashMap[ProcessRef.Unknown, ProcessRef.Unknown]()
+  private val pendingDeliveries = java.util.concurrent.ConcurrentLinkedQueue[Deliver[F]]()
 
   private[parapet] def continueSeqAfter(seq: Long): Unit =
     deliveryJournal.foreach(_.continueAfter(seq))
@@ -153,7 +160,13 @@ class Context[F[_]](
     * code can route everything through the context.
     */
   def schedule(task: Task[F]): F[SubmissionResult] =
-    scheduler.submit(task)
+    if (replaying) {
+      task match {
+        case d @ Deliver(_) => effect.delay(pendingDeliveries.add(d)).as(Ok)
+      }
+    } else {
+      scheduler.submit(task)
+    }
 
   /** Registers `child` under `parent` in the supervision graph. The child receives a fresh [[ProcessState]] (mailbox,
     * locks) and is wired into the [[Context]] but does not automatically receive lifecycle events - see
@@ -267,7 +280,9 @@ class Context[F[_]](
       recovery.boot(processes0) >>
       effect.delay {
         bootMode = BootMode.Live
-      } >> Monad.sequence(getProcesses.map(process => sendStartEvent(process.ref))).void
+      } >> Monad.sequence(getProcesses.map(process => sendStartEvent(process.ref))).void >>
+      Monad.sequenceDiscard(pendingDeliveries.asScala.toList.map(scheduler.submit(_).void)) >>
+      effect.delay(pendingDeliveries.clear())
 
   /** Durable journal delivery-sequence high-water, if any; seeds the delivery counter at boot. */
   private[parapet] def journalMaxSeq: F[Option[Long]] = deliveryJournal.fold(effect.pure(Option.empty[Long]))(_.maxSeq)
