@@ -94,6 +94,10 @@ final class EffectStore[F[_]](config: JournalConfig, clock: Clock = Clock())(usi
   def getOutcome(process: ProcessRef.Unknown, key: EffectKey): F[Option[EffectOutcome]] =
     effect.delay(effectOutcomes.get(process.value).flatMap(o => o.get(key)))
 
+  /** Whether the log of `process` holds a record of a delivery after `seq`. */
+  def hasRecordsAfter(process: ProcessRef.Unknown, seq: Long): F[Boolean] =
+    effect.delay(effectOutcomes.get(process.value).exists(_.maxSeq > seq))
+
   /** The highest delivery `seq` in any effect log, or None when no log holds a record. */
   def maxSeq: F[Option[Long]] =
     effect.delay(highestSeq)
@@ -203,38 +207,35 @@ final class EffectStore[F[_]](config: JournalConfig, clock: Clock = Clock())(usi
     if entries.nonEmpty then Some(SeqRange(entries.head.key.deliverySeq, entries.last.key.deliverySeq))
     else Option.empty
 
-  // Effect outcomes per process
   class EffectOutcomes(log: EffectLog) {
-    val outcomes: mutable.Map[EffectKey, EffectOutcome]           = mutable.Map.empty
-    val entrires: ListBuffer[(SeqRange, () => List[EffectEntry])] = ListBuffer.empty
-    var currentRange                                              = SeqRange(-1, -1)
+    private val outcomes: mutable.Map[EffectKey, EffectOutcome] = mutable.Map.empty
+    private val segments: ListBuffer[(SeqRange, () => List[EffectEntry])] = ListBuffer.empty
+    var lastSeq                                                   = -1L
 
     {
-      log.readFooters().map { (p, f) =>
-        entrires :+ (SeqRange(f.footer.minSeq, f.footer.maxSeq), () => log.readSegment(p))
+      log.readFooters().foreach { (path, footer) =>
+        segments.append(
+          (SeqRange(footer.footer.minSeq, footer.footer.maxSeq), () => log.readSegment(path).get.entries)
+        )
       }
       val active = log.readActive()
-      range(active) match
-        case Some(range) =>
-          entrires.append((range, () => active))
-        case None => ()
+      range(active).foreach(range => segments.append((range, () => active)))
     }
 
-    def get(key: EffectKey): Option[EffectOutcome] = {
-      require(
-        key.deliverySeq >= currentRange.minSeq,
-        s"out of range seq. ${key.deliverySeq}} should be >= ${currentRange.minSeq}"
-      )
-      if (!currentRange.contains(key.deliverySeq)) {
-        while (entrires.nonEmpty) {
-          val (range, entries) = entrires.remove(0)
-          if (range.contains(key.deliverySeq)) {
-            logger.debug(s"found range=$range for ${key.deliverySeq}")
-            outcomes.clear()
-            entries().foreach { e =>
-              outcomes.put(e.key, e.outcome)
-            }
-            currentRange = range
+    val maxSeq: Long = segments.lastOption.fold(-1L)((range, _) => range.maxSeq)
+
+    def get(key: EffectKey): Option[EffectOutcome] = synchronized {
+      val seq = key.deliverySeq
+      require(seq >= lastSeq, s"out of order seq. $seq should be >= $lastSeq")
+      lastSeq = seq
+      val started = segments.takeWhile((range, _) => range.minSeq <= seq)
+      if (started.nonEmpty) {
+        segments.remove(0, started.size)
+        outcomes.filterInPlace((recorded, _) => recorded.deliverySeq >= seq)
+        started.foreach { (range, entries) =>
+          if (range.maxSeq >= seq) {
+            logger.debug(s"reading range=$range for $seq")
+            entries().foreach(e => outcomes.put(e.key, e.outcome))
           }
         }
       }
