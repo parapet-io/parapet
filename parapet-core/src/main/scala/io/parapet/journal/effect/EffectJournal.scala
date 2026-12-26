@@ -36,6 +36,13 @@ final class EffectJournal[F[_]](store: EffectStore[F], config: JournalConfig)(us
   /** Starts the recorder, which writes admitted records until [[close]]. A journal is started once. */
   private[parapet] def start: F[Unit] = recorder.start
 
+  def getOutcome(processRef: ProcessRef.Unknown, key: EffectKey): F[Option[EffectOutcome]] =
+    store.getOutcome(processRef, key)
+
+  /** Whether the log of `processRef`, as boot found it, holds a record of a delivery after `seq`. */
+  def hasRecordsAfter(processRef: ProcessRef.Unknown, seq: Long): F[Boolean] =
+    store.hasRecordsAfter(processRef, seq)
+
   /** Writes all records admitted before this call returns. */
   def flush(): F[Unit] = recorder.flush()
 

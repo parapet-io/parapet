@@ -31,6 +31,16 @@ object Fiber:
     def cancel: DslF[F, Unit] =
       unrecorded(suspend(fiber.cancel))
 
+  final class PureFiber[F[_], A](outcome: Outcome[A]) extends Fiber[F, A] with WithDsl[F]:
+
+    import dsl.*
+
+    def join: DslF[F, Outcome[A]] =
+      eval(outcome)
+
+    def cancel: DslF[F, Unit] =
+      unit
+
   /** A trivial fiber that wraps an already-known value; used by the `Id` interpreter where fork is degenerate.
     */
   final class IdFiber[A](value: A) extends Fiber[[x] =>> x, A] with WithDsl[[x] =>> x]:
