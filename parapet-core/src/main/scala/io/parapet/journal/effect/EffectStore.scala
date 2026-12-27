@@ -4,18 +4,18 @@ import io.parapet.ProcessRef
 import io.parapet.effect.Monad.*
 import io.parapet.effect.Outcome.{Canceled, Failed, Succeeded}
 import io.parapet.effect.{Clock, Effect, Monad, Parallel}
-import io.parapet.journal.{FileUtils, JournalConfig}
+import io.parapet.journal.effect.EffectLog.SeqRange
 import io.parapet.journal.effect.EffectStore.*
 import io.parapet.journal.log.Log
+import io.parapet.journal.{FileUtils, JournalConfig}
+import org.slf4j.LoggerFactory
 
 import java.nio.file.{Files, Path}
 import scala.collection.mutable
+import scala.collection.mutable.ListBuffer
 import scala.concurrent.CancellationException
 import scala.jdk.CollectionConverters.*
 import scala.util.Try
-
-//trait EffectStore[F[_]]:
-//  def
 
 /** The effect logs of all processes: one [[EffectLog]] per process, in `<dataDir>/effects/<process ID>`, where the ID
   * is [[FileUtils.processId]] of the process's reference. A process's log is created when its first record is written.
@@ -34,6 +34,7 @@ final class EffectStore[F[_]](config: JournalConfig, clock: Clock = Clock())(usi
 ):
   require(config.maxOpenLogs > 0, s"maxOpenLogs must be positive, got ${config.maxOpenLogs}")
 
+  private val logger    = LoggerFactory.getLogger(getClass)
   private val directory = Path.of(config.dataDir).resolve("effects")
 
   // Every log, by its process.
@@ -44,6 +45,8 @@ final class EffectStore[F[_]](config: JournalConfig, clock: Clock = Clock())(usi
 
   // The logs that hold their open file, the least recently written first.
   private val active = new LRU[String, EffectLog](config.maxOpenLogs, (_, log) => log.release().get)
+
+  private val effectOutcomes = mutable.HashMap.empty[String, EffectOutcomes]
 
   // The highest seq in any log, durable under the configured durability.
   @volatile private var highestSeq = Option.empty[Long]
@@ -64,6 +67,7 @@ final class EffectStore[F[_]](config: JournalConfig, clock: Clock = Clock())(usi
             val log = newLog(process, logDirectory)
             logs(process) = log
             log.init()
+            effectOutcomes += (process -> new EffectOutcomes(log))
             log.maxSeq().foreach { seq =>
               lastSeqs(process) = seq
               raiseHighest(seq)
@@ -86,6 +90,13 @@ final class EffectStore[F[_]](config: JournalConfig, clock: Clock = Clock())(usi
         written >> write(group)
       }
     }
+
+  def getOutcome(process: ProcessRef.Unknown, key: EffectKey): F[Option[EffectOutcome]] =
+    effect.delay(effectOutcomes.get(process.value).flatMap(o => o.get(key)))
+
+  /** Whether the log of `process` holds a record of a delivery after `seq`. */
+  def hasRecordsAfter(process: ProcessRef.Unknown, seq: Long): F[Boolean] =
+    effect.delay(effectOutcomes.get(process.value).exists(_.maxSeq > seq))
 
   /** The highest delivery `seq` in any effect log, or None when no log holds a record. */
   def maxSeq: F[Option[Long]] =
@@ -191,6 +202,47 @@ final class EffectStore[F[_]](config: JournalConfig, clock: Clock = Clock())(usi
 
   private def raiseHighest(seq: Long): Unit =
     highestSeq = Some(highestSeq.fold(seq)(Math.max(_, seq)))
+
+  private def range(entries: List[EffectEntry]): Option[SeqRange] =
+    if entries.nonEmpty then Some(SeqRange(entries.head.key.deliverySeq, entries.last.key.deliverySeq))
+    else Option.empty
+
+  class EffectOutcomes(log: EffectLog) {
+    private val outcomes: mutable.Map[EffectKey, EffectOutcome]           = mutable.Map.empty
+    private val segments: ListBuffer[(SeqRange, () => List[EffectEntry])] = ListBuffer.empty
+    var lastSeq                                                           = -1L
+
+    {
+      log.readFooters().foreach { (path, footer) =>
+        segments.append(
+          (SeqRange(footer.footer.minSeq, footer.footer.maxSeq), () => log.readSegment(path).get.entries)
+        )
+      }
+      val active = log.readActive()
+      range(active).foreach(range => segments.append((range, () => active)))
+    }
+
+    val maxSeq: Long = segments.lastOption.fold(-1L)((range, _) => range.maxSeq)
+
+    def get(key: EffectKey): Option[EffectOutcome] = synchronized {
+      val seq = key.deliverySeq
+      require(seq >= lastSeq, s"out of order seq. $seq should be >= $lastSeq")
+      lastSeq = seq
+      val started = segments.takeWhile((range, _) => range.minSeq <= seq)
+      if (started.nonEmpty) {
+        segments.remove(0, started.size)
+        outcomes.filterInPlace((recorded, _) => recorded.deliverySeq >= seq)
+        started.foreach { (range, entries) =>
+          if (range.maxSeq >= seq) {
+            logger.debug(s"reading range=$range for $seq")
+            entries().foreach(e => outcomes.put(e.key, e.outcome))
+          }
+        }
+      }
+      outcomes.get(key)
+    }
+
+  }
 
 object EffectStore:
 

@@ -184,9 +184,21 @@ final class Recovery[F[_]](context: Context[F], interpreter: Interpreter[F])(usi
                 case Success(event) =>
                   val scope     = Scope.empty.put(Scope.Cause, entry.id)
                   val recording = Recording.Branch(EffectKey(entry.seq, Nil))
-                  runHandler(
+                  replayHandler(entry, event)(
                     state.process(event).foldMap(interpreter.interpret(entry.sender, state, scope, recording)).void
-                  ) >> effect.delay(state.checkpoints.onDelivered(entry.seq))
+                  ) >>
+                    // A fork that runs again under Execute ends before the next delivery, as it does live.
+                    state.fibers.waitForCompletion >>
+                    effect.delay(state.checkpoints.onDelivered(entry.seq))
+
+  private def replayHandler(entry: JournalEntry, event: Event)(program: => F[Unit]): F[Unit] =
+    runHandler(program).handleErrorWith {
+      case violation: RecoveryContractViolation => effect.raiseError(violation)
+      case error                                =>
+        effect.delay(
+          logger.error(s"replay: process ${entry.receiver} has failed to handle event $event, seq ${entry.seq}", error)
+        )
+    }
 
   private def runHandler(program: => F[Unit]): F[Unit] =
     Effect.observeOutcome(effect.suspend(program)).flatMap {

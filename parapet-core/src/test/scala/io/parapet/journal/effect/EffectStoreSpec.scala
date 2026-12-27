@@ -7,7 +7,7 @@ import io.parapet.{Event, ProcessRef}
 import org.scalatest.funsuite.AnyFunSuite
 import org.scalatest.matchers.should.Matchers.*
 
-import java.nio.file.{Files, Path}
+import java.nio.file.{Files, NoSuchFileException, Path}
 import scala.jdk.CollectionConverters.*
 
 /** The effect logs of all processes on local files: routing, the order check, the bound on open logs, and boot. */
@@ -21,10 +21,14 @@ class EffectStoreSpec extends AnyFunSuite:
     EffectKey(seq, List(PathSegment(id, PathSegment.Kind.Suspend)))
 
   private def entry(seq: Long, id: Int): EffectEntry =
-    EffectEntry(key(seq, id), EffectOutcome.Success(Array(id.toByte)))
+    EffectEntry(key(seq, id), EffectOutcome.Success(Array(seq.toByte, id.toByte)))
 
   private def config(dir: Path, maxOpenLogs: Int = JournalConfig.DefaultMaxOpenLogs): JournalConfig =
     JournalConfig(dataDir = dir.toString, maxOpenLogs = maxOpenLogs)
+
+  // A segment always takes its first record, and here no second one: every record but the last is in a sealed segment.
+  private def oneRecordPerSegment(dir: Path): JournalConfig =
+    config(dir).copy(maxSegmentBytes = 1L)
 
   private def opened(config: JournalConfig): EffectStore[TestIO] =
     val store = new EffectStore[TestIO](config)
@@ -44,6 +48,20 @@ class EffectStoreSpec extends AnyFunSuite:
     try
       val sealedEntries = log.readFooters().flatMap((path, _) => log.readSegment(path).get.entries)
       (sealedEntries ++ log.readActive()).map(_.key).toVector
+    finally log.close()
+
+  /** The bytes recorded at `key`, `(seq, id)` in the records of this spec, or None when nothing is recorded there. */
+  private def recorded(store: EffectStore[TestIO], process: ProcessRef.Unknown, key: EffectKey): Option[Seq[Int]] =
+    store.getOutcome(process, key).unsafeRun().map {
+      case EffectOutcome.Success(bytes) => bytes.toSeq.map(_.toInt)
+      case other                        => fail(s"expected a success at $key, got $other")
+    }
+
+  /** The sealed segments in the log of `process`, oldest first, each with its lowest and highest seq. */
+  private def sealedSegments(dir: Path, process: ProcessRef.Unknown): Vector[(Path, Long, Long)] =
+    val log = new EffectLog(process.value, logConfig(logDirectory(dir, process)))
+    log.init()
+    try log.readFooters().map((path, segment) => (path, segment.footer.minSeq, segment.footer.maxSeq)).toVector
     finally log.close()
 
   private def names(dir: Path): Vector[String] =
@@ -195,6 +213,100 @@ class EffectStoreSpec extends AnyFunSuite:
     store.close().unsafeRun()
 
     keys(dir, a) shouldBe Vector(key(1L, 1))
+  }
+
+  test("after open, getOutcome finds the outcomes of the previous run in its sealed segments and its open file") {
+    val dir      = Files.createTempDirectory("effect-store-spec")
+    val segments = config(dir).copy(maxSegmentBytes = 300)
+    val first    = opened(segments)
+    for seq <- 1L to 20L do first.append(Vector(a -> entry(seq, 1), a -> entry(seq, 2))).unsafeRun()
+    first.append(Vector(b -> entry(21L, 1))).unsafeRun()
+    first.close().unsafeRun()
+
+    val ranges = sealedSegments(dir, a).map((_, min, max) => (min, max))
+    withClue(s"expected several sealed segments, some with more than one delivery: $ranges\n") {
+      ranges.size should be > 2
+      ranges.exists((min, max) => min < max) shouldBe true
+    }
+
+    val second = opened(segments)
+    for seq <- 1 to 20; id <- 1 to 2 do recorded(second, a, key(seq, id)) shouldBe Some(Seq(seq, id))
+    recorded(second, a, key(20L, 3)) shouldBe None
+    recorded(second, a, key(21L, 1)) shouldBe None
+    recorded(second, b, key(21L, 1)) shouldBe Some(Seq(21, 1))
+    recorded(second, c, key(1L, 1)) shouldBe None
+    second.close().unsafeRun()
+  }
+
+  test("a delivery whose records fill several segments is read whole, also when the next one shares its last segment") {
+    val dir   = Files.createTempDirectory("effect-store-spec")
+    val first = opened(oneRecordPerSegment(dir))
+    first.append(Vector(entry(1L, 1), entry(1L, 2), entry(1L, 3)).map(a -> _)).unsafeRun()
+    first.close().unsafeRun()
+    // The third record is in the open file, which this run continues with the next deliveries.
+    val second = opened(config(dir))
+    second.append(Vector(entry(2L, 1), entry(4L, 1)).map(a -> _)).unsafeRun()
+    second.close().unsafeRun()
+    sealedSegments(dir, a).map((_, min, max) => (min, max)) shouldBe Vector((1L, 1L), (1L, 1L))
+
+    val third = opened(config(dir))
+    // The order in which forks ask is not the order of their records.
+    Vector(3, 1, 2).foreach(id => recorded(third, a, key(1L, id)) shouldBe Some(Seq(1, id)))
+    recorded(third, a, key(2L, 1)) shouldBe Some(Seq(2, 1))
+    // Delivery 3 recorded nothing.
+    recorded(third, a, key(3L, 1)) shouldBe None
+    recorded(third, a, key(4L, 1)) shouldBe Some(Seq(4, 1))
+    third.close().unsafeRun()
+  }
+
+  test("segments that hold only deliveries before the first one asked for are not read") {
+    val dir   = Files.createTempDirectory("effect-store-spec")
+    val first = opened(oneRecordPerSegment(dir))
+    first.append((1L to 4L).map(seq => a -> entry(seq, 1)).toVector).unsafeRun()
+    first.close().unsafeRun()
+
+    val sealedPaths = sealedSegments(dir, a).map((path, _, _) => path)
+    sealedPaths should have size 3
+    val second = opened(config(dir))
+    // Reading a deleted segment fails. A snapshot covers deliveries 1 and 2, so replay asks for 3 first.
+    sealedPaths.take(2).foreach(Files.delete)
+    recorded(second, a, key(3L, 1)) shouldBe Some(Seq(3, 1))
+    recorded(second, a, key(4L, 1)) shouldBe Some(Seq(4, 1))
+    second.close().unsafeRun()
+  }
+
+  test("a segment that cannot be read fails getOutcome, and is not taken for a missing outcome") {
+    val dir   = Files.createTempDirectory("effect-store-spec")
+    val first = opened(oneRecordPerSegment(dir))
+    first.append(Vector(a -> entry(1L, 1), a -> entry(2L, 1))).unsafeRun()
+    first.close().unsafeRun()
+
+    val sealedPaths = sealedSegments(dir, a).map((path, _, _) => path)
+    sealedPaths should have size 1
+    val second = opened(config(dir))
+    sealedPaths.foreach(Files.delete)
+    intercept[NoSuchFileException](second.getOutcome(a, key(1L, 1)).unsafeRun())
+    second.close().unsafeRun()
+  }
+
+  test("hasRecordsAfter looks at the last delivery that boot found in the log of that process") {
+    val dir   = Files.createTempDirectory("effect-store-spec")
+    val first = opened(oneRecordPerSegment(dir))
+    first.append(Vector(a -> entry(1L, 1), a -> entry(3L, 1), b -> entry(5L, 1))).unsafeRun()
+    first.hasRecordsAfter(a, 0L).unsafeRun() shouldBe false
+    first.close().unsafeRun()
+
+    val second = opened(config(dir))
+    second.hasRecordsAfter(a, 1L).unsafeRun() shouldBe true
+    second.hasRecordsAfter(a, 2L).unsafeRun() shouldBe true
+    second.hasRecordsAfter(a, 3L).unsafeRun() shouldBe false
+    second.hasRecordsAfter(b, 3L).unsafeRun() shouldBe true
+    second.hasRecordsAfter(c, 0L).unsafeRun() shouldBe false
+
+    // Replay records a missing outcome under Execute, which does not count as a later delivery.
+    second.append(Vector(a -> entry(6L, 1))).unsafeRun()
+    second.hasRecordsAfter(a, 3L).unsafeRun() shouldBe false
+    second.close().unsafeRun()
   }
 
   test("maxOpenLogs must be positive") {

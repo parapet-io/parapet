@@ -51,7 +51,9 @@ object EffectLog:
   final case class Footer(minSeq: Long, maxSeq: Long) derives Codec
 
   /** The lowest and highest delivery `seq` in the segment being written. */
-  final case class SeqRange(minSeq: Long, maxSeq: Long)
+  final case class SeqRange(minSeq: Long, maxSeq: Long) {
+    def contains(seq: Long): Boolean = minSeq <= seq && seq <= maxSeq
+  }
 
   /** The process whose log is in the directory `dir`, read from a segment header without opening the log: the open
     * file's, or a sealed segment's when the open file has none. None when no file holds a header, so the log holds no

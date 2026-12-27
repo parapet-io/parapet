@@ -1,5 +1,7 @@
 package io.parapet.journal
 
+import io.parapet.journal.EffectReplayPolicy.FailFast
+
 import java.util.concurrent.TimeUnit
 import scala.concurrent.duration.FiniteDuration
 
@@ -10,6 +12,15 @@ enum JournalDurability:
 
   /** Append completes when the operating system has accepted the bytes into its page cache. */
   case ProcessCrash
+
+enum EffectReplayPolicy:
+  /** If there is no recorded outcome for a key => execute effect and record its outcome. If the process has records of
+    * later deliveries, the outcome was not lost in a crash => throw RecoveryContractViolation
+    */
+  case Execute
+
+  /** If there is no recorded outcome for a key => throw RecoveryContractViolation */
+  case FailFast
 
 /** Tuning for [[DeliveryJournal]] and [[effect.EffectJournal]], which share every setting.
   *
@@ -45,7 +56,8 @@ final case class JournalConfig(
     durability: JournalDurability = JournalDurability.HostCrash,
     maxSegmentBytes: Long = JournalStoreLocal.DefaultMaxSegmentBytes,
     maxEntryBytes: Int = JournalStoreLocal.DefaultMaxEntryBytes,
-    maxOpenLogs: Int = JournalConfig.DefaultMaxOpenLogs
+    maxOpenLogs: Int = JournalConfig.DefaultMaxOpenLogs,
+    effectReplayPolicy: EffectReplayPolicy = FailFast
 )
 
 object JournalConfig:
