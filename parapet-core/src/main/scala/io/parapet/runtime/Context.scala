@@ -6,7 +6,7 @@ import io.parapet.effect.Queue.ChannelType
 import io.parapet.effect.*
 import io.parapet.exceptions.{RecoveryContractViolation, UnknownProcessException}
 import io.parapet.journal.*
-import io.parapet.journal.effect.{EffectEntry, EffectJournal, EffectStore}
+import io.parapet.journal.effect.{EffectEntry, EffectJournal, EffectKey, EffectStore}
 import io.parapet.runtime.Context.*
 import io.parapet.runtime.DslInterpreter.Interpreter
 import io.parapet.runtime.Scheduler.{Deliver, Ok, SubmissionResult, Task, TaskQueue}
@@ -88,6 +88,7 @@ class Context[F[_]](
   /** Records `draft` in the delivery journal and returns its assigned delivery `seq`. Only valid when journalling is on
     * (the caller reaches this only for a journalable delivery).
     */
+  // todo remove
   private[parapet] def admit(draft: JournalDraft): F[Long] =
     deliveryJournal.fold(effect.raiseError[Long](new IllegalStateException("journal is not enabled")))(_.admit(draft))
 
@@ -109,13 +110,13 @@ class Context[F[_]](
   /** The largest encoded effect record the effect journal accepts. */
   private[parapet] def maxEffectEntryBytes: Int = config.journal.maxEntryBytes
 
-  /** Encode lazily before the recorder can assign a delivery sequence. */
-  private[parapet] def encodeEvent[A <: Event](event: A, codec: Codec[A]): F[Array[Byte]] =
-    effect.suspend {
-      codec.encode(event) match
-        case Success(encoded) => effect.pure(encoded)
-        case Failure(error)   => effect.raiseError(error)
-    }
+//  /** Encode lazily before the recorder can assign a delivery sequence. */
+//  private[parapet] def encodeEvent[A <: Event](event: A, codec: Codec[A]): F[Array[Byte]] =
+//    effect.suspend {
+//      codec.encode(event) match
+//        case Success(encoded) => effect.pure(encoded)
+//        case Failure(error)   => effect.raiseError(error)
+//    }
 
   /** Stops the journals, publishing any buffered tail: the effect journal first, so a crash between the two leaves
     * outcomes without their delivery, which replay never reads, and not deliveries without their outcomes. No-op when
@@ -137,17 +138,34 @@ class Context[F[_]](
     deliveryJournal.foreach(_.continueAfter(seq))
 
   private var _scheduler: Scheduler[F] = _
+  private var _interpreter: Interpreter[F] = _
+  private var _orchestrator: Orchestrator[F] = _
 
   /** The scheduler bound to this context via [[bind]]; `null` until then.
     */
   private[runtime] def scheduler: Scheduler[F] = _scheduler
 
+  private[runtime] def interpreter: Interpreter[F] = _interpreter
+
   /** Binds `scheduler` to this context and creates the built-in system processes. Must run before [[Scheduler.start]].
     */
   def bind(scheduler: Scheduler[F]): F[Unit] =
     effect.delay {
+      require(_scheduler == null)
       _scheduler = scheduler
     } >> createSysProcesses
+
+  def bind(interpreter: Interpreter[F]): F[Unit] =
+    effect.delay {
+      require(_interpreter == null)
+      _interpreter = interpreter
+    }
+
+  def bind(orchestrator: Orchestrator[F]): F[Unit] =
+    effect.delay {
+      require(_orchestrator == null)
+      _orchestrator = orchestrator
+    }
 
   private[runtime] def createSysProcesses: F[Unit] =
     for
@@ -159,13 +177,11 @@ class Context[F[_]](
   /** Submits a [[Scheduler.Task]] for execution. Equivalent to calling the scheduler directly but kept here so user
     * code can route everything through the context.
     */
-  def schedule(task: Task[F]): F[SubmissionResult] =
+  def send(envelope: Envelope, position: Option[EffectKey]): F[SubmissionResult] =
     if (replaying) {
-      task match {
-        case d @ Deliver(_) => effect.delay(pendingDeliveries.add(d)).as(Ok)
-      }
+      effect.delay(pendingDeliveries.add(Deliver(envelope, seq = None, position =position))).as(Ok) // fixme deliver doesn't go to the scheduler. it should go to orchestrator
     } else {
-      scheduler.submit(task)
+      _orchestrator.deliver(envelope, position)
     }
 
   /** Registers `child` under `parent` in the supervision graph. The child receives a fresh [[ProcessState]] (mailbox,
@@ -217,27 +233,6 @@ class Context[F[_]](
           )
         case Some(_) => effect.pure(())
 
-  private def recordRegistration(parent: Process[F, ?], child: ProcessRef.Unknown): F[Unit] =
-    if replaying then effect.pure(())
-    else
-      deliveryJournal match
-        case None    => effect.pure(())
-        case Some(_) =>
-          effect.delay(Envelope(ProcessRef.SystemRef, Registered(child), parent.ref)).flatMap { envelope =>
-            encodeEvent(Registered(child), RegisteredEventCodec).flatMap { encoded =>
-              admit(
-                JournalDraft(
-                  envelope.id,
-                  envelope.sender,
-                  envelope.receiver,
-                  envelope.cause,
-                  encoded,
-                  parent.version,
-                  io.parapet.journal.JournalEntry.Kind.Registration
-                )
-              )
-            }.void
-          }
 
   /** Direct children of `parent` in the supervision graph. */
   def child(parent: ProcessRef.Unknown): Vector[ProcessRef.Unknown] =
@@ -413,6 +408,7 @@ object Context:
       queue: TaskQueue[F],
       val process: Process[F, ?],
       val terminationSignal: Deferred[F, Unit],
+      val mailboxLock: Lock[F],
       clock: Clock
   )(using effect: Effect[F]):
 
@@ -444,6 +440,9 @@ object Context:
     /** Non-blocking enqueue; returns `false` when the mailbox is full. */
     def tryPut(task: Task[F]): F[Boolean] =
       queue.tryEnqueue(task)
+
+    def put(task: Task[F]): F[Unit] =
+      queue.enqueue(task)
 
     /** Non-blocking dequeue; returns `None` when the mailbox is empty. */
     def tryTakeTask: F[Option[Task[F]]] =
@@ -607,4 +606,5 @@ object Context:
           if processBufferSize == -1 then Queue.unbounded[F, Task[F]]()
           else Queue.bounded[F, Task[F]](processBufferSize, ChannelType.SPSC)
         terminationSignal <- Deferred[F, Unit]()
-      yield new ProcessState[F](queue, process, terminationSignal, clock)
+        mailbox <- Lock()
+      yield new ProcessState[F](queue, process, terminationSignal, mailbox, clock)

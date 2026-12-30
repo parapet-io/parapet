@@ -26,7 +26,8 @@ trait Lock[F[_]]:
   /** Runs `body` while holding the lock and releases it afterwards regardless of success or failure.
     */
   def withPermit[A](body: => F[A])(using effect: Effect[F]): F[A] =
-    effect.guarantee(acquire.flatMap(_ => body))(release)
+    effect.uncancellable(poll =>
+      acquire.flatMap( _ => effect.guarantee(poll(body))(release)))
 
 /** [[Lock]] factory. */
 object Lock:

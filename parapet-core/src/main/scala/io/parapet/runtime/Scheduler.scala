@@ -8,12 +8,13 @@ import io.parapet.effect.Monad.*
 import io.parapet.effect.Queue.ChannelType
 import io.parapet.effect.{Effect, Outcome, Parallel, Queue}
 import io.parapet.exceptions.*
-import io.parapet.journal.JournalDraft
+import io.parapet.journal.{DeliveryJournal, JournalDraft, JournalEntry}
 import io.parapet.journal.effect.EffectKey
 import io.parapet.runtime.Context.ProcessState
 import io.parapet.runtime.DslInterpreter.Interpreter
 import io.parapet.runtime.Recording.Off
 import io.parapet.runtime.Scheduler.*
+import io.parapet.runtime.Scheduler.SchedulerImpl.sendToDeadLetter
 import io.parapet.snapshot.Snapshotable
 import io.parapet.{Codec, Event, Process, ProcessRef}
 import org.slf4j.LoggerFactory
@@ -43,6 +44,8 @@ trait Scheduler[F[_]]:
     */
   def submit(task: Task[F]): F[SubmissionResult]
 
+  def maybeSignal(processState: ProcessState[F], task: Deliver[F]): F[Unit]
+
 /** Companion holding scheduler primitives, configuration, and the default implementation. */
 object Scheduler:
   /** Internal heartbeat event used to wake worker fibers without delivering a payload. */
@@ -61,7 +64,7 @@ object Scheduler:
   sealed trait Task[F[_]]
 
   /** Deliver `envelope` to its addressed process. */
-  final case class Deliver[F[_]](envelope: Envelope) extends Task[F]
+  final case class Deliver[F[_]](envelope: Envelope, seq: Option[Long], position: Option[EffectKey]) extends Task[F]
 
   /** A mailbox holding [[Task]]s for a single process. */
   type TaskQueue[F[_]] = Queue[F, Task[F]]
@@ -142,6 +145,8 @@ object Scheduler:
 
   /** Rejected: the receiver's [[ProcessRef]] is not registered. */
   case object UnknownProcess extends SubmissionResult
+
+  case object UnmatchedEvent extends SubmissionResult
 
   /** Rejected: the receiver has been terminated. */
   case object TerminatedProcess extends SubmissionResult
@@ -227,28 +232,51 @@ object Scheduler:
           logger.info("scheduler has been shut down")
       }
 
-    private def submit(processState: ProcessState[F], task: Deliver[F]): F[SubmissionResult] =
-      processState.tryPut(task).flatMap {
-        case true =>
-          logger.debug(
-            s"Scheduler::submit(ps=${processState.process}, task=$task) - task added to the process queue"
-          ) >>
-            processState.acquired
-              .flatMap {
-                case true =>
-                  logger.debug(
-                    s"Scheduler::submit(ps=${processState.process}, task=$task) - lock is already acquired. do not notify"
-                  )
-                case false =>
-                  effect.suspend(selectSubmitQueue().enqueue(Signal(task.envelope))) >>
-                    logger.debug(
-                      s"Scheduler::submit(ps=${processState.process}, task=$task) - added to notification queue. id:${task.envelope.id}"
-                    )
-              }
-              .as(Ok)
-        case false =>
-          logger.warn(s"process ${processState.process} event queue is full").as(ProcessQueueIsFull)
-      }
+
+    /*
+
+
+    - journal off:
+      old logic
+    - journal on:
+
+      process is replayble:
+        lock
+        write to journal
+        put
+
+      process not replayble:
+        tryPut:
+        - false
+        write to journal
+
+    */
+
+//    private def tryEnqueue(processState: ProcessState[F], task: Deliver[F]): F[SubmissionResult] =
+//      processState.tryPut(task).flatMap {
+//        case true =>
+//          logger.debug(
+//            s"Scheduler::submit(ps=${processState.process}, task=$task) - task added to the process queue"
+//          ) >> maybeSignal(processState, task).as(Ok)
+//        case false =>
+//          logger.warn(s"process ${processState.process} event queue is full").as(ProcessQueueIsFull)
+//      }
+
+
+    def maybeSignal(processState: ProcessState[F], task: Deliver[F]): F[Unit] = {
+      processState.acquired
+        .flatMap {
+          case true =>
+            logger.debug(
+              s"Scheduler::submit(ps=${processState.process}, task=$task) - lock is already acquired. do not notify"
+            )
+          case false =>
+            effect.suspend(selectSubmitQueue().enqueue(Signal(task.envelope))) >>
+              logger.debug(
+                s"Scheduler::submit(ps=${processState.process}, task=$task) - added to notification queue. id:${task.envelope.id}"
+              )
+        }
+    }
 
     def sendUnknownProcessError(task: Deliver[F]): F[Unit] =
       val envelope = task.envelope
@@ -262,7 +290,7 @@ object Scheduler:
 
     def submit(task: Task[F]): F[SubmissionResult] =
       task match
-        case deliverTask @ Deliver(envelope) =>
+        case scheduleTask @ Deliver(envelope, seq, _) =>
           val sender        = envelope.sender
           val event         = envelope.event
           val receiver      = envelope.receiver
@@ -270,9 +298,10 @@ object Scheduler:
           effect.suspend(
             context.getProcessState(receiver) match
               case None =>
-                sendUnknownProcessError(deliverTask).as(UnknownProcess)
+                sendUnknownProcessError(scheduleTask).as(UnknownProcess)
               case Some(processState) =>
                 event match
+                  // todo Kill can go to Orchestrator
                   case Kill =>
                     logger.debug(s"Scheduler::submit(ps=$processState, task=$task) - interrupted") >>
                       SchedulerImpl
@@ -296,7 +325,7 @@ object Scheduler:
                         )
                         .as(Ok)
                   case _ =>
-                    submit(processState, deliverTask)
+                    maybeSignal(processState, scheduleTask).as(Ok)
           )
         case unsupported =>
           effect.raiseError(new RuntimeException(s"unsupported task: $unsupported"))
@@ -495,26 +524,7 @@ object Scheduler:
         else if (snapEnabled) effect.delay(processState.checkpoints.onDelivered()) >> effect.pure(Off)
         else effect.pure(Off)
 
-      private def journalAdmit[A <: Event](envelope: Envelope, codec: Codec[A], processVersion: Long): F[Long] =
-        // onConsume checked that the receiver handles this non-system event. The cast reconnects that fact after the
-        // receiver's input type was erased by the runtime process registry.
-        context.encodeEvent(envelope.event.asInstanceOf[A], codec).flatMap { encoded =>
-          context.admit(
-            JournalDraft(
-              envelope.id,
-              envelope.sender,
-              envelope.receiver,
-              envelope.cause,
-              encoded,
-              processVersion
-            )
-          )
-        }
-
-      /** Runtime events are not recorded at the delivery seam. */
-      private def journaled(event: Event): Boolean =
-        !event.isInstanceOf[SystemEvent]
-
+      
       /** Snapshots the process when a trigger is due: the every-N ceiling mid-burst (`drained = false`), or any dirty
         * state at the mailbox-drain boundary (`drained = true`). Runs while the worker holds the process lock, at a
         * mid-event-free point, so [[Snapshotable.serialize]] reads stable state.
@@ -555,7 +565,7 @@ object Scheduler:
             processState.stopped.flatMap {
               case true =>
                 sendToDeadLetter(
-                  deadLetterOf(envelope, ProcessStoppedException(process.ref)),
+                  DeadLetter.of(envelope, ProcessStoppedException(process.ref)),
                   context,
                   interpreter,
                   deliveryScope
@@ -576,7 +586,7 @@ object Scheduler:
               processState.stopped.flatMap { stopped =>
                 if terminated || stopped then
                   sendToDeadLetter(
-                    deadLetterOf(envelope, new IllegalStateException(s"process=$process is terminated")),
+                    DeadLetter.of(envelope, new IllegalStateException(s"process=$process is terminated")),
                     context,
                     interpreter,
                     deliveryScope
@@ -709,9 +719,6 @@ object Scheduler:
     private def failureOf(envelope: Envelope, error: Throwable): Failure =
       Failure(envelope.sender, envelope.event, envelope.receiver, error)
 
-    private def deadLetterOf(envelope: Envelope, error: Throwable): DeadLetter =
-      DeadLetter(envelope.sender, envelope.event, envelope.receiver, error)
-
     /** Routes a failed delivery back to its sender, or to the dead-letter sink. */
     private def sendErrorToSender[F[_]](
         envelope: Envelope,
@@ -727,7 +734,7 @@ object Scheduler:
 
       sender match
         case Some(state) => send(SystemRef, failure, state, interpreter, scope)
-        case None        => sendToDeadLetter(deadLetterOf(envelope, error), context, interpreter, scope)
+        case None        => sendToDeadLetter(DeadLetter.of(envelope, error), context, interpreter, scope)
 
     private def sendToDeadLetter[F[_]](
         deadLetter: DeadLetter,

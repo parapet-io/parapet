@@ -1,24 +1,29 @@
 package io.parapet.journal
 
+import io.parapet.journal.effect.EffectKey
 import io.parapet.{Codec, ProcessRef}
+
 import java.nio.ByteBuffer
 import scala.util.Try
 
-/** A recorded delivery. Application codecs own the entire event payload, including any version information about it.
-  * `processVersion` is the [[io.parapet.Process.version]] of the receiver when the delivery was recorded.
-  */
-final case class JournalEntry(
-    seq: Long,
-    id: Long,
-    sender: ProcessRef.Unknown,
-    receiver: ProcessRef.Unknown,
-    cause: Long,
-    event: Array[Byte],
-    processVersion: Long,
-    kind: JournalEntry.Kind = JournalEntry.Kind.Event
-) derives Codec
+
+
+sealed trait JournalEntry derives Codec:
+  def seq: Long
 
 object JournalEntry {
+
+  val UnknowSeq: Long = -1
+
+  case class Stored(seq: Long, id:Long, sender: ProcessRef.Unknown, receiver: ProcessRef.Unknown,
+                    cause:Long, event: Array[Byte], processVersion:Long, position: Option[EffectKey]) extends JournalEntry
+
+//  case class ChildRegistered(seq: Long, parent, child, position: Option[EffectKey])
+
+  case class Processed(seq: Long, receiver:ProcessRef.Unknown, eventSeq:Long) extends JournalEntry
+
+//  case class Dropped(seq: Long, receiver, eventSeq) extends JournalEntry
+
 
   /** Runtime record routing, independent of application payload formats. */
   enum Kind(val id: Int):

@@ -17,6 +17,8 @@ import io.parapet.ProcessRef
   * @param processVersion
   *   the [[io.parapet.Process.version]] of `receiver`
   */
+@deprecated
+// delete it. DeliveryJournal can use JournalEntry directly
 final private[parapet] case class JournalDraft(
     id: Long,
     sender: ProcessRef.Unknown,

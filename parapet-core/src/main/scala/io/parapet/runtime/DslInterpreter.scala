@@ -61,7 +61,7 @@ object DslInterpreter:
   def apply[F[_]](context: Context[F])(using effect: Effect[F]): Interpreter[F] =
     Impl(context)
 
-  /** Default [[Interpreter]] implementation. Delegates routing to [[Context.schedule]] and applies any registered
+  /** Default [[Interpreter]] implementation. Delegates routing to [[Context.send]] and applies any registered
     * [[EventTransformer]] before enqueueing.
     */
   final class Impl[F[_]](context: Context[F])(using effect: Effect[F])
@@ -414,7 +414,7 @@ object DslInterpreter:
             case Dsl.Unlock(ref) =>
               context.getProcessState(ref).get.release >>
                 context
-                  .schedule(
+                  .send(
                     Scheduler.Deliver(Envelope(ProcessRef.SystemRef, Scheduler.Inbox, ref))
                   )
                   .void
@@ -654,6 +654,8 @@ object DslInterpreter:
     private val NotStarted: Cancellable[F] = new Cancellable[F]:
       def cancel: DslF[F, Unit] = Free.pure(())
 
+
+    // todo add position
     private def send(
         sender: ProcessRef.Unknown,
         eventThunk: () => Event,
@@ -665,7 +667,7 @@ object DslInterpreter:
           case Some(transformer) => transformer.transform(eventThunk())
           case None              => eventThunk()
         val envelope = Envelope(sender, event, receiver, scope)
-        context.schedule(Deliver(envelope)).flatMap {
+        context.send(envelope, None).flatMap {
           case ProcessQueueIsFull => effect.delay(logger.debug(s"mailbox full for $receiver; dropping $envelope"))
           case _                  => effect.pure(())
         }

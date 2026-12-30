@@ -170,6 +170,7 @@ trait ParApp[F[_]] extends FlowSyntax[F]:
           // started journal can close.
           _                 <- context.deliveryJournal.map(_.start).getOrElse(effect.pure(()))
           _                 <- context.effectJournal.map(_.start).getOrElse(effect.pure(()))
+          _                 <- context.bind(interp)
           _                 <- context.bind(scheduler)
           deadLetterProcess <- deadLetter
           _                 <- context.boot(ps.toList :+ deadLetterProcess, interp)

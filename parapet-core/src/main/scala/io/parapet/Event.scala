@@ -1,5 +1,7 @@
 package io.parapet
 
+import io.parapet.runtime.Envelope
+
 /** Marker trait for any value that can flow between [[Process]] instances.
   *
   * Every message exchanged through the parapet runtime - system signals, user commands, dead-letter notifications,
@@ -84,3 +86,6 @@ object Event:
   object DeadLetter:
     private[parapet] def apply(f: Failure): DeadLetter =
       new DeadLetter(f.sender, f.event, f.receiver, f.error)
+
+    private[parapet] def of(envelope: Envelope, error: Throwable): DeadLetter =
+      DeadLetter(envelope.sender, envelope.event, envelope.receiver, error)
