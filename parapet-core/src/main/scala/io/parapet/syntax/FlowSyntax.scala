@@ -21,8 +21,8 @@ trait FlowSyntax[F[_]] extends EventSyntax[F] with WithDsl[F]:
     def handleError[B >: A](f: Throwable => DslF[F, B]): DslF[F, B] =
       dsl.handleError(fa, f)
 
-    /** Runs `fa` and ensures `f` runs afterwards regardless of outcome (try/finally). */
-    def guarantee(f: => DslF[F, Unit]): DslF[F, Unit] =
+    /** Runs `fa` and ensures `f` runs afterwards regardless of outcome (try/finally), returning `fa`'s result. */
+    def guarantee(f: => DslF[F, Unit]): DslF[F, A] =
       dsl.guarantee(fa, f)
 
     /** Runs `fa`, then `f`, returning `fa`'s result. */

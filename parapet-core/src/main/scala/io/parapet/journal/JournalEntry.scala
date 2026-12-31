@@ -1,40 +1,62 @@
 package io.parapet.journal
 
+import io.parapet.journal.effect.EffectKey
 import io.parapet.{Codec, ProcessRef}
-import java.nio.ByteBuffer
-import scala.util.Try
 
-/** A recorded delivery. Application codecs own the entire event payload, including any version information about it.
-  * `processVersion` is the [[io.parapet.Process.version]] of the receiver when the delivery was recorded.
+/** A record of the delivery journal. All records share one numbering: a record is created with
+  * [[JournalEntry.UnknownSeq]], and the recorder gives it its `seq` when it is admitted.
   */
-final case class JournalEntry(
-    seq: Long,
-    id: Long,
-    sender: ProcessRef.Unknown,
-    receiver: ProcessRef.Unknown,
-    cause: Long,
-    event: Array[Byte],
-    processVersion: Long,
-    kind: JournalEntry.Kind = JournalEntry.Kind.Event
-) derives Codec
+sealed trait JournalEntry derives Codec:
+  def seq: Long
 
 object JournalEntry {
 
-  /** Runtime record routing, independent of application payload formats. */
-  enum Kind(val id: Int):
-    case Event        extends Kind(0)
-    case Registration extends Kind(1)
+  /** The `seq` of a record that is not admitted yet. */
+  val UnknownSeq: Long = -1
 
-  object Kind {
-    def fromId(id: Int): Kind = id match {
-      case 0 => Kind.Event
-      case 1 => Kind.Registration
-      case _ => throw new IllegalArgumentException(s"unknown journal entry kind: $id")
-    }
+  // Cases are encoded by ordinal, so new cases are only appended.
 
-    given Codec[Kind] with {
-      def encode(value: Kind): Try[Array[Byte]] = summon[Codec[Int]].encode(value.id)
-      def decode(buffer: ByteBuffer): Try[Kind] = Try(fromId(buffer.getInt()))
-    }
-  }
+  /** An event sent to a replayable process, stored before it goes into the mailbox. Its `seq` is the number of the
+    * delivery.
+    *
+    * @param id
+    *   identity of the source envelope
+    * @param sender
+    *   the originating process
+    * @param receiver
+    *   the addressed process
+    * @param cause
+    *   id of the envelope that caused this delivery (`0` for none)
+    * @param event
+    *   the opaque payload produced by the application codec, which owns any version information about it
+    * @param processVersion
+    *   the [[io.parapet.Process.version]] of `receiver` when the event was stored
+    * @param position
+    *   the place of the send in its handler  .
+    */
+  final case class Stored(
+      seq: Long,
+      id: Long,
+      sender: ProcessRef.Unknown,
+      receiver: ProcessRef.Unknown,
+      cause: Long,
+      event: Array[Byte],
+      processVersion: Long,
+      position: Option[EffectKey]
+  ) extends JournalEntry
+
+  /** The handler of delivery `eventSeq` registered `child` under `parent`. Recovery uses it to replay a dynamic process
+    * tree in the right order.
+    */
+  final case class ChildRegistered(
+      seq: Long,
+      parent: ProcessRef.Unknown,
+      child: ProcessRef.Unknown,
+      eventSeq: Long
+  ) extends JournalEntry
+
+  /** `receiver` handled delivery `eventSeq`: its handler and the forks of the handler completed. A handler that failed
+    * or cancelled itself completed too.
+    */
+  final case class Processed(seq: Long, receiver: ProcessRef.Unknown, eventSeq: Long) extends JournalEntry
 }

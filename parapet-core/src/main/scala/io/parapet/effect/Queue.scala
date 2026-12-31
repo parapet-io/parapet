@@ -12,14 +12,6 @@ trait Queue[F[_], A] extends Queue.Enqueue[F, A] with Queue.Dequeue[F, A]
 
 /** [[Queue]] type-class members and built-in implementations. */
 object Queue:
-  /** Hint describing the expected concurrency pattern. Implementations may use this to pick a more efficient backing
-    * structure (e.g., SPSC ring buffer for single-producer/ single-consumer mailboxes).
-    *
-    * The default JDK-backed [[JdkQueue]] ignores this hint.
-    */
-  enum ChannelType:
-    case MPMC, MPSC, SPMC, SPSC
-
   /** Producer-side interface. */
   trait Enqueue[F[_], A]:
     /** Suspends until `value` can be added. */
@@ -72,11 +64,9 @@ object Queue:
       effect.blocking(Option(queue.poll(timeout.toNanos, TimeUnit.NANOSECONDS)))
 
   /** Bounded [[Queue]] backed by [[java.util.concurrent.ArrayBlockingQueue]]. */
-  def bounded[F[_], A](capacity: Int, channelType: ChannelType = ChannelType.MPMC)(using
-      effect: Effect[F]
-  ): F[Queue[F, A]] =
+  def bounded[F[_], A](capacity: Int)(using effect: Effect[F]): F[Queue[F, A]] =
     effect.delay(new JdkQueue[F, A](new ArrayBlockingQueue[A](capacity)))
 
   /** Unbounded [[Queue]] backed by [[java.util.concurrent.LinkedBlockingQueue]]. */
-  def unbounded[F[_], A](channelType: ChannelType = ChannelType.MPMC)(using effect: Effect[F]): F[Queue[F, A]] =
+  def unbounded[F[_], A](using effect: Effect[F]): F[Queue[F, A]] =
     effect.delay(new JdkQueue[F, A](new LinkedBlockingQueue[A]()))

@@ -26,7 +26,7 @@ trait Lock[F[_]]:
   /** Runs `body` while holding the lock and releases it afterwards regardless of success or failure.
     */
   def withPermit[A](body: => F[A])(using effect: Effect[F]): F[A] =
-    effect.guarantee(acquire.flatMap(_ => body))(release)
+    effect.uncancellable(poll => acquire.flatMap(_ => effect.guarantee(poll(effect.suspend(body)))(release)))
 
 /** [[Lock]] factory. */
 object Lock:
@@ -36,9 +36,9 @@ object Lock:
       val semaphore = new Semaphore(1)
       new Lock[F]:
         def acquire: F[Unit] =
-          effect.blocking {
-            semaphore.acquire()
-            ()
+          tryAcquire.flatMap {
+            case true  => effect.pure(())
+            case false => effect.blocking(semaphore.acquire())
           }
 
         def tryAcquire: F[Boolean] =

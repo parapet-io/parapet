@@ -5,6 +5,7 @@ import io.parapet.dsl.Dsl
 import io.parapet.dsl.Dsl.DslF
 import io.parapet.effect.Monad.*
 import io.parapet.effect.{Deferred, Effect}
+import io.parapet.exceptions.*
 import io.parapet.runtime.Scope
 
 import java.util.concurrent.atomic.AtomicLong
@@ -30,7 +31,7 @@ import scala.util.Try
   * @param ref
   *   optional fixed reference; defaults to a fresh UUID.
   */
-class Channel[F[_], Res <: Event](
+private[parapet] class Channel[F[_], Res <: Event](
     override val ref: ProcessRef[Event] = ProcessRef.jdkUUIDRef[Event]
 )(using Effect[F], ClassTag[Res])
     extends Process[F, Event]:
@@ -80,8 +81,8 @@ class Channel[F[_], Res <: Event](
             completeAndReset(active, scala.util.Failure(error))
           case _ => unit
       }
-    case Initialize | Start | Restored | Kill => unit
-    case event                                =>
+    case Initialize | Start | Restored => unit
+    case event                         =>
       dsl.unsafe.withSender { sender =>
         withScope { scope =>
           inFlight match
@@ -192,27 +193,8 @@ class Channel[F[_], Res <: Event](
   private def completeAndReset(active: InFlight[F, Res], result: Try[Res]): DslF[F, Unit] =
     resetAndWaitForRequest ++ complete(active, result)
 
-/** Constructors and exceptions for [[Channel]]. */
-object Channel:
-  /** Base exception type raised by channel operations. */
-  sealed class ChannelException(message: String, cause: Throwable = null) extends RuntimeException(message, cause)
-
-  /** Raised when the channel is stopped while a request is in flight. */
-  final case class ChannelInterruptedException(message: String, cause: Throwable = null)
-      extends ChannelException(message, cause)
-
-  /** Raised when a second request arrives before the previous one completes. */
-  final case class IllegalChannelStateException(message: String, cause: Throwable = null)
-      extends ChannelException(message, cause)
-
-  /** Raised when a request waits longer than the configured timeout. */
-  final case class ChannelTimeoutException(timeout: FiniteDuration, cause: Throwable = null)
-      extends ChannelException(s"channel request timed out after $timeout", cause)
-
-  /** Raised when the channel receives an event that cannot satisfy the expected reply contract. */
-  final case class UnexpectedChannelResponseException(message: String, cause: Throwable = null)
-      extends ChannelException(message, cause)
-
+/** Constructors for [[Channel]]. */
+private[parapet] object Channel:
   /** Builds a fresh [[Channel]] with a UUID ref. */
   def apply[F[_], Res <: Event](using Effect[F], ClassTag[Res]): Channel[F, Res] =
     new Channel[F, Res]()

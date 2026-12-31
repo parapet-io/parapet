@@ -1,6 +1,6 @@
 package io.parapet
 
-import io.parapet.Event.SystemEvent
+import io.parapet.Event.{Kill, SystemEvent}
 import io.parapet.dsl.Dsl.{DslF, WithDsl}
 import io.parapet.effect.Effect
 import io.parapet.runtime.{Context, Scheduler}
@@ -59,8 +59,10 @@ trait Process[F[_], In <: Event](using codecAvailability: CodecAvailability[In])
   val ref: ProcessRef[In] = ProcessRef.jdkUUIDRef[In]
 
   /** Maximum number of pending events this process will buffer, or `-1` to use the global default from [[ParConfig]].
-    * Beyond the limit, [[Scheduler]] returns [[Scheduler.ProcessQueueIsFull]] and the sender is responsible for
-    * backpressure.
+    * Beyond the limit, new events are dropped with a warning in the log; the sender is not told.
+    *
+    * It does not apply to a [[Replayable]] process while the journal is on: its events are stored before they go into
+    * the mailbox, and a stored event is always accepted.
     */
   val bufferSize: Int = -1
 
@@ -165,10 +167,11 @@ trait Process[F[_], In <: Event](using codecAvailability: CodecAvailability[In])
           // A per-ask child: the ref is derived from a counter rather than a UUID so that a replayed handler
           // registers the same ref the journal recorded for it.
           val channel = new Channel[F, Res](ref.child[Event](s"ask-${askIds.incrementAndGet()}"))
-          val release = dsl.halt(channel.ref)
-          (dsl.register(ref, channel) ++ channel.send(event, receiver, timeout))
-            .handleError(error => release ++ dsl.raiseError[Try[Res]](error))
-            .through(release)
+          // Kill cancels the timeout of the channel and removes the channel.
+          dsl.guarantee(
+            dsl.register(ref, channel) ++ channel.send(event, receiver, timeout),
+            dsl.send(Kill, channel.ref)
+          )
       }
 
   /** Alias for [[and]]. */

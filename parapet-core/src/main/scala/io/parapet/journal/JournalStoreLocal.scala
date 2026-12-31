@@ -49,7 +49,8 @@ class JournalStoreLocal[F[_]](
         checkSequences(entries)
         entries.foreach(entry => log.append(entry).get)
         log.sync().get
-        val appended = entries.map(entry => HighWater(entry.seq, math.max(entry.id, entry.cause))).reduce(_.merge(_))
+        val appended =
+          entries.map(entry => HighWater(entry.seq, DeliveryLog.maxEnvelopeId(entry))).reduce(_.merge(_))
         highWater = Some(highWater.fold(appended)(_.merge(appended)))
     }
 

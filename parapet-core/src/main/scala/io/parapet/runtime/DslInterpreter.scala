@@ -10,7 +10,6 @@ import io.parapet.exceptions.{RecordedEffectException, RecoveryContractViolation
 import io.parapet.journal.EffectReplayPolicy
 import io.parapet.journal.effect.{EffectEntry, EffectKey, EffectOutcome, FailureData, PathSegment}
 import io.parapet.runtime.Context.{FiberTracker, ProcessState}
-import io.parapet.runtime.Scheduler.{Deliver, ProcessQueueIsFull}
 import io.parapet.runtime.Scope
 import io.parapet.{Codec, Event, Process, ProcessRef}
 
@@ -61,7 +60,7 @@ object DslInterpreter:
   def apply[F[_]](context: Context[F])(using effect: Effect[F]): Interpreter[F] =
     Impl(context)
 
-  /** Default [[Interpreter]] implementation. Delegates routing to [[Context.schedule]] and applies any registered
+  /** Default [[Interpreter]] implementation. Delegates routing to [[Context.send]] and applies any registered
     * [[EventTransformer]] before enqueueing.
     */
   final class Impl[F[_]](context: Context[F])(using effect: Effect[F])
@@ -379,8 +378,9 @@ object DslInterpreter:
               ).map(fiber => Fiber.RuntimeFiber(fiber).asInstanceOf[A])
 
             case Register(parent, process: Process[F, ?] @unchecked) =>
-              if context.replaying then context.register(parent, process).void
-              else context.registerAndStart(parent, process).void
+              val eventSeq = recording.key.map(_.deliverySeq)
+              if context.replaying then context.register(parent, process, eventSeq).void
+              else context.registerAndStart(parent, process, eventSeq).void
 
             case RaiseError(error) =>
               effect.raiseError(error)
@@ -394,30 +394,22 @@ object DslInterpreter:
                   case error => onError(error).asInstanceOf[DslF[F, A]].foldMap(same(scope))
                 }
 
-            case Halt(ref) =>
-              context.remove(ref).void
-
             case Guarantee(body, finalizer) =>
               effect
                 .guarantee(
-                  body().asInstanceOf[DslF[F, Any]].foldMap(same(scope))
+                  body().asInstanceOf[DslF[F, A]].foldMap(same(scope))
                 ) {
                   finalizer()
                     .asInstanceOf[DslF[F, Unit]]
                     .foldMap(same(scope))
                 }
-                .void
 
             case Dsl.Lock(ref) =>
               context.getProcessState(ref).get.acquire.void
 
             case Dsl.Unlock(ref) =>
               context.getProcessState(ref).get.release >>
-                context
-                  .schedule(
-                    Scheduler.Deliver(Envelope(ProcessRef.SystemRef, Scheduler.Inbox, ref))
-                  )
-                  .void
+                context.send(Envelope(ProcessRef.SystemRef, Scheduler.Wake, ref), None).void
 
             case WithScope(f) =>
               f.asInstanceOf[Scope => DslF[F, A]]
@@ -654,6 +646,7 @@ object DslInterpreter:
     private val NotStarted: Cancellable[F] = new Cancellable[F]:
       def cancel: DslF[F, Unit] = Free.pure(())
 
+    // todo add position
     private def send(
         sender: ProcessRef.Unknown,
         eventThunk: () => Event,
@@ -665,10 +658,7 @@ object DslInterpreter:
           case Some(transformer) => transformer.transform(eventThunk())
           case None              => eventThunk()
         val envelope = Envelope(sender, event, receiver, scope)
-        context.schedule(Deliver(envelope)).flatMap {
-          case ProcessQueueIsFull => effect.delay(logger.debug(s"mailbox full for $receiver; dropping $envelope"))
-          case _                  => effect.pure(())
-        }
+        context.send(envelope, None).void
       }
 
     private def trackBackground[A](

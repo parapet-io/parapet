@@ -754,11 +754,11 @@ object EffectJournalIntgSpec:
   private def logDirectory(dir: Path, process: ProcessRef.Unknown): Path =
     dir.resolve("effects").resolve(FileUtils.processId(process.value))
 
-  /** The recorded deliveries, read once the application has stopped. */
-  private def readDeliveries(dir: Path): Vector[JournalEntry] =
+  /** The stored events, read once the application has stopped. */
+  private def readDeliveries(dir: Path): Vector[JournalEntry.Stored] =
     val store = new JournalStoreLocal[ParIO](JournalStoreLocal.Config(dir))
     store.open().unsafeRunSync()
-    try store.read(0L).unsafeRunSync()
+    try store.read(0L).unsafeRunSync().collect { case stored: JournalEntry.Stored => stored }
     finally store.close().unsafeRunSync()
 
   /** The records in the effect log of `process`, read once the application has stopped. */

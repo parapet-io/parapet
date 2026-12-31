@@ -19,14 +19,15 @@ class JournalStoreLocalSpec extends AnyFunSuite:
   private val sealEveryEntry = 1L
 
   private def entry(seq: Long, receiver: ProcessRef.Unknown = a, id: Long = 0L, cause: Long = 0L) =
-    JournalEntry(
+    JournalEntry.Stored(
       seq,
       id,
       a,
       receiver,
       cause,
       s"e$seq".getBytes(UTF_8),
-      processVersion = 1L
+      processVersion = 1L,
+      position = None
     )
 
   private def newDirectory(): Path = Files.createTempDirectory("journal-spec")
@@ -154,14 +155,15 @@ class JournalStoreLocalSpec extends AnyFunSuite:
   test("read preserves every field of an entry") {
     val journal = store(newDirectory())
     journal.append(Vector(entry(1, receiver = b, id = 4L, cause = 2L))).unsafeRun()
-    val loaded = journal.read(0L).unsafeRun().head
+    val Vector(loaded: JournalEntry.Stored) = journal.read(0L).unsafeRun(): @unchecked
     loaded.seq shouldBe 1L
     loaded.id shouldBe 4L
     loaded.sender shouldBe a
     loaded.receiver shouldBe b
     loaded.cause shouldBe 2L
     new String(loaded.event, UTF_8) shouldBe "e1"
-    loaded.kind shouldBe JournalEntry.Kind.Event
+    loaded.processVersion shouldBe 1L
+    loaded.position shouldBe None
   }
 
   test("batches go to one segment until it is full") {

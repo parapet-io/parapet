@@ -7,12 +7,11 @@ package io.parapet.snapshot
   * @param dataDir
   *   directory holding the per-process snapshot files; must survive restarts for recovery to be useful.
   * @param maxEventsPerSnapshot
-  *   cadence ceiling: a process that keeps receiving events without draining its mailbox is snapshotted at least every
-  *   this many deliveries. Bounds how many events a restore/replay has to re-fold.
+  *   a process is snapshotted at least every this many events. Bounds how many events a restart has to replay.
   * @param maxSnapshotIntervalMillis
-  *   time-based cadence for a continuously-busy process: while it has unsnapshotted state and never drains its mailbox,
-  *   it is snapshotted at least this often (wall-clock). Bounds how much real-time work a crash can lose. `0` disables
-  *   the time trigger, leaving cadence purely event-count driven.
+  *   a process with changes is snapshotted when this much time has passed since its last snapshot, also when it gets no
+  *   more events. Without the journal, a crash or a stop loses the changes made since the last snapshot. `0` turns it
+  *   off: then only `maxEventsPerSnapshot` counts, and a process with fewer events gets no snapshot.
   * @param queueCapacity
   *   capacity of the background snapshot-writer queue; a snapshot enqueued when it is full is dropped (best-effort).
   */
@@ -20,7 +19,7 @@ final case class SnapshotConfig(
     enabled: Boolean = false,
     dataDir: String = "parapet-snapshots",
     maxEventsPerSnapshot: Int = 1000,
-    maxSnapshotIntervalMillis: Long = 0,
+    maxSnapshotIntervalMillis: Long = 10000,
     queueCapacity: Int = 1024
 )
 

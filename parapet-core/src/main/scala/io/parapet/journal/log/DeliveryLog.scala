@@ -23,7 +23,7 @@ class DeliveryLog(config: Config, highWaterStore: HighWaterStore, clock: Clock =
     State(
       minSeq = Math.min(state.minSeq, entry.seq),
       maxSeq = Math.max(state.maxSeq, entry.seq),
-      maxId = Math.max(Math.max(state.maxId, entry.id), entry.cause)
+      maxId = Math.max(state.maxId, maxEnvelopeId(entry))
     )
 
   override protected def createFooter(state: State): Footer =
@@ -79,6 +79,13 @@ class DeliveryLog(config: Config, highWaterStore: HighWaterStore, clock: Clock =
 }
 
 object DeliveryLog {
+
+  /** The highest envelope ID in `entry`, or 0 when it holds none: only a stored event has an envelope. */
+  def maxEnvelopeId(entry: JournalEntry): Long =
+    entry match {
+      case stored: JournalEntry.Stored                                => Math.max(stored.id, stored.cause)
+      case _: (JournalEntry.ChildRegistered | JournalEntry.Processed) => 0L
+    }
 
   case class Header(id: Long, seq: Long) derives Codec
   case class Footer(minSeq: Long, maxSeq: Long, maxId: Long) derives Codec

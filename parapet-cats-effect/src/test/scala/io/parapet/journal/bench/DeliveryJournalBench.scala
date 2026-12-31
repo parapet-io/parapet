@@ -59,7 +59,7 @@ object DeliveryJournalBench:
   // ----------------------------------------------------------------- admitters
 
   private trait Admitter:
-    def admit(draft: JournalDraft): IO[Long]
+    def admit(entry: JournalEntry): IO[Long]
     def flush: IO[Unit]
     def close: IO[Unit]
 
@@ -67,7 +67,7 @@ object DeliveryJournalBench:
       journal: DeliveryJournal[IO],
       writer: EffectFiber[IO, Unit]
   ) extends Admitter:
-    def admit(draft: JournalDraft): IO[Long] = journal.admit(draft)
+    def admit(entry: JournalEntry): IO[Long] = journal.admit(entry)
     def flush: IO[Unit]                      = journal.flush()
     def close: IO[Unit]                      =
       journal.close().flatMap(_ => writer.join).flatMap {
@@ -188,16 +188,18 @@ object DeliveryJournalBench:
         // Include encoding in admission latency, as when the recorder owned encoding.
         IO.monotonic.flatMap { started =>
           IO.delay(
-            JournalDraft(
+            JournalEntry.Stored(
+              JournalEntry.UnknownSeq,
               envelopeIds.incrementAndGet(),
               fixture.sender,
               fixture.receiver,
               0L,
               PayloadCodec.encode(fixture.payload).get,
-              processVersion = 1L
+              processVersion = 1L,
+              position = None
             )
-          ).flatMap { draft =>
-            fixture.admitter.admit(draft).flatMap { _ =>
+          ).flatMap { entry =>
+            fixture.admitter.admit(entry).flatMap { _ =>
               IO.monotonic.flatMap { ended =>
                 IO.delay { out(base + i) = (ended - started).toNanos }.flatMap(_ => step(i + 1))
               }

@@ -2,12 +2,13 @@ package io.parapet.tests.intg.scheduler
 
 import io.parapet.{ParConfig, ProcessRef}
 import io.parapet.runtime.Scheduler.*
-import io.parapet.runtime.{Context, EventTransformers, Scheduler}
+import io.parapet.runtime.{Context, EventTransformers, Orchestrator, Scheduler}
 import io.parapet.syntax.logger.*
 import io.parapet.tests.intg.scheduler.*
 import io.parapet.tests.intg.scheduler.TaskSubmitter.submitAll
 import io.parapet.tests.intg.*
 import io.parapet.testutils.EventStore
+import org.slf4j.LoggerFactory
 
 import java.nio.charset.StandardCharsets
 import java.nio.file.{Files, Paths}
@@ -30,12 +31,6 @@ trait SchedulerTestRunner[F[_]] extends IntegrationSpec[F] {
       .map(_.trim)
       .filter(_.nonEmpty)
 
-  private def forceDiagnostics: Boolean =
-    sys.props
-      .get("scheduler.spec.diagnostics")
-      .orElse(sys.env.get("SCHEDULER_SPEC_DIAGNOSTICS"))
-      .exists(_.trim.equalsIgnoreCase("true"))
-
   def run(specs: Seq[StabilitySpec]): Unit =
     val filtered = schedulerSpecFilter match
       case Some(filter) => specs.filter(spec => spec.name.contains(filter))
@@ -43,7 +38,6 @@ trait SchedulerTestRunner[F[_]] extends IntegrationSpec[F] {
 
     filtered
       .filter(_.enabled)
-      .map(spec => if forceDiagnostics then spec.withDiagnostics else spec)
       .foreach(run)
 
   /** Executes `spec` for `spec.samples` iterations.
@@ -59,8 +53,7 @@ trait SchedulerTestRunner[F[_]] extends IntegrationSpec[F] {
         "number_of_submitters"       -> spec.numberOfSubmitters,
         "blocking_ratio"             -> spec.blockingRatio,
         "workload"                   -> spec.workload.name,
-        "work_distribution_strategy" -> spec.wds.name,
-        "dev_mode"                   -> spec.devMode
+        "work_distribution_strategy" -> spec.wds.name
       )
 
       val eventStore = new EventStore[F, TestEvent]
@@ -72,8 +65,7 @@ trait SchedulerTestRunner[F[_]] extends IntegrationSpec[F] {
 
       val parConfig = ParConfig(
         processBufferSize = -1,
-        schedulerConfig = spec.config,
-        devMode = spec.devMode
+        schedulerConfig = spec.config
       )
 
       val program = for {
@@ -81,11 +73,13 @@ trait SchedulerTestRunner[F[_]] extends IntegrationSpec[F] {
           parConfig,
           EventTransformers.empty
         )
-        scheduler <- Scheduler[F](spec.config, context, interpreter(context))
+        scheduler <- Scheduler[F](spec.config, context)
+        _         <- context.bind(interpreter(context))
+        _         <- context.bind(new Orchestrator(context))
         _         <- context.bind(scheduler)
         fiber     <- ct.start(scheduler.start)
         _         <- context.registerAll(ProcessRef.SystemRef, processes.toList)
-        _         <- submitAll(scheduler, tasks, spec.numberOfSubmitters)
+        _         <- submitAll(context, tasks, spec.numberOfSubmitters)
         _         <- eventStore.await0(tasks.size, fiber)
       } yield ()
 
@@ -151,7 +145,6 @@ object SchedulerTestRunner {
     sb.append(s"workload: ${spec.workload.name}\n")
     sb.append(s"blockingRatio: ${spec.blockingRatio}\n")
     sb.append(s"wds: ${spec.wds.name}\n")
-    sb.append(s"devMode: ${spec.devMode}\n")
     cause.foreach { t =>
       sb.append(s"\n=== error ===\n")
       sb.append(s"${t.getClass.getName}: ${t.getMessage}\n")
@@ -195,15 +188,14 @@ object SchedulerTestRunner {
       sb.append(f"  $ok$ref%-32s expected=${pr.expected}%5d actual=${pr.actual}%5d\n")
     }
 
-    if (spec.devMode)
+    if (LoggerFactory.getLogger(classOf[Scheduler[?]]).isDebugEnabled)
       sb.append(
         "\nScheduler DEBUG log is at target/scheduler-test.log (append mode). Grep for " +
           "`traceId:` or the envelope ids above to reconstruct the causal chain.\n"
       )
     else
       sb.append(
-        "\ndevMode was OFF - no scheduler DEBUG log was emitted. Re-run with " +
-          "`.withDiagnostics` on the StabilitySpec to capture trace ids next time.\n"
+        "\nThe scheduler DEBUG log was off. Re-run with -Dscheduler.log.level=DEBUG to capture trace ids next time.\n"
       )
 
     Files.writeString(file, sb.toString, StandardCharsets.UTF_8)

@@ -35,13 +35,18 @@
     </appender>
 
     <!--
-      Scheduler logs are only emitted when `ParConfig.devMode = true`; the stress harness enables it.
-      Route them to the file at DEBUG so each envelope hop leaves a trace.
+      Scheduler logs go to the file. At DEBUG each envelope hop leaves a trace, which is too slow for a normal test
+      run, so the default is INFO. Set it with -Dscheduler.log.level=DEBUG or SCHEDULER_LOG_LEVEL=DEBUG; the
+      `schedulerStress` sbt task uses DEBUG.
     -->
-    <logger name="io.parapet.runtime.Scheduler" level="DEBUG" additivity="false">
+    <property name="schedulerLevel" value="${scheduler.log.level:-${SCHEDULER_LOG_LEVEL:-INFO}}"/>
+    <logger name="io.parapet.runtime.Scheduler" level="${schedulerLevel}" additivity="false">
         <appender-ref ref="file"/>
     </logger>
-    <logger name="parapet-scheduler" level="DEBUG" additivity="false">
+    <logger name="io.parapet.runtime.Orchestrator" level="${schedulerLevel}" additivity="false">
+        <appender-ref ref="file"/>
+    </logger>
+    <logger name="parapet-scheduler" level="${schedulerLevel}" additivity="false">
         <appender-ref ref="file"/>
     </logger>
     <logger name="io.parapet.tests.intg" level="INFO" additivity="false">

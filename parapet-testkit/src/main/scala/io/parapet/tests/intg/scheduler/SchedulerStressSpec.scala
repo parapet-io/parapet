@@ -109,7 +109,7 @@ object SchedulerStressSpec {
       workload = workload,
       numberOfSubmitters = submitters,
       blockingRatio = blocking
-    ).withDiagnostics
+    )
   }
 
 }

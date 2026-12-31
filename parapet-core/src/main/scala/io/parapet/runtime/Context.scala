@@ -1,22 +1,21 @@
 package io.parapet.runtime
 
-import io.parapet.Event.{Initialize, Registered, Start}
+import io.parapet.Event.{Initialize, Start}
 import io.parapet.effect.Monad.*
-import io.parapet.effect.Queue.ChannelType
 import io.parapet.effect.*
 import io.parapet.exceptions.{RecoveryContractViolation, UnknownProcessException}
 import io.parapet.journal.*
-import io.parapet.journal.effect.{EffectEntry, EffectJournal, EffectStore}
+import io.parapet.journal.effect.{EffectEntry, EffectJournal, EffectKey, EffectStore}
 import io.parapet.runtime.Context.*
 import io.parapet.runtime.DslInterpreter.Interpreter
-import io.parapet.runtime.Scheduler.{Deliver, Ok, SubmissionResult, Task, TaskQueue}
+import io.parapet.runtime.Orchestrator.{Ok, SubmissionResult}
+import io.parapet.runtime.Scheduler.{Deliver, Task, TaskQueue}
 import io.parapet.snapshot.{SnapshotManager, SnapshotStorage, Snapshotable}
-import io.parapet.{Codec, Event, ParConfig, Process, ProcessRef, Replayable}
+import io.parapet.{Event, ParConfig, Process, ProcessRef, Replayable}
 
 import java.util.concurrent.atomic.{AtomicBoolean, AtomicReference}
 import scala.collection.mutable.ListBuffer
 import scala.jdk.CollectionConverters.*
-import scala.util.{Failure, Success}
 import java.util.concurrent.ConcurrentHashMap
 
 /** The runtime state for a single parapet application: registry of running processes, supervision graph, event log, and
@@ -42,9 +41,6 @@ class Context[F[_]](
     private[parapet] val effectJournal: Option[EffectJournal[F]]
 )(using effect: Effect[F]):
   self =>
-
-  /** Convenience accessor for [[ParConfig.devMode]]. */
-  val devMode: Boolean = config.devMode
 
   /** Enables/Disables snapshotting. */
   val snapshotEnabled: Boolean = snapshotManager.isDefined
@@ -85,12 +81,6 @@ class Context[F[_]](
 
   private[parapet] def bootMode_=(mode: BootMode): Unit = bootModeRef.set(mode)
 
-  /** Records `draft` in the delivery journal and returns its assigned delivery `seq`. Only valid when journalling is on
-    * (the caller reaches this only for a journalable delivery).
-    */
-  private[parapet] def admit(draft: JournalDraft): F[Long] =
-    deliveryJournal.fold(effect.raiseError[Long](new IllegalStateException("journal is not enabled")))(_.admit(draft))
-
   /** Admits a recorded effect outcome of `process` to the effect journal. Only valid when journalling is on (the caller
     * reaches this only for an operation recorded under a journaled delivery). At replay a failure to record it is a
     * [[RecoveryContractViolation]], so recovery does not take it for a failure of the handler.
@@ -106,16 +96,12 @@ class Context[F[_]](
         case error => effect.raiseError(error)
       }
 
+  /** Whether the effect log of `process`, as boot found it, holds an outcome of a delivery after `seq`. */
+  private[runtime] def hasEffectsAfter(process: ProcessRef.Unknown, seq: Long): F[Boolean] =
+    effectJournal.fold(effect.pure(false))(_.hasRecordsAfter(process, seq))
+
   /** The largest encoded effect record the effect journal accepts. */
   private[parapet] def maxEffectEntryBytes: Int = config.journal.maxEntryBytes
-
-  /** Encode lazily before the recorder can assign a delivery sequence. */
-  private[parapet] def encodeEvent[A <: Event](event: A, codec: Codec[A]): F[Array[Byte]] =
-    effect.suspend {
-      codec.encode(event) match
-        case Success(encoded) => effect.pure(encoded)
-        case Failure(error)   => effect.raiseError(error)
-    }
 
   /** Stops the journals, publishing any buffered tail: the effect journal first, so a crash between the two leaves
     * outcomes without their delivery, which replay never reads, and not deliveries without their outcomes. No-op when
@@ -136,18 +122,41 @@ class Context[F[_]](
   private[parapet] def continueSeqAfter(seq: Long): Unit =
     deliveryJournal.foreach(_.continueAfter(seq))
 
-  private var _scheduler: Scheduler[F] = _
+  private var _scheduler: Scheduler[F]       = _
+  private var _interpreter: Interpreter[F]   = _
+  private var _orchestrator: Orchestrator[F] = _
 
   /** The scheduler bound to this context via [[bind]]; `null` until then.
     */
   private[runtime] def scheduler: Scheduler[F] = _scheduler
 
+  /** The interpreter bound to this context via [[bind]]; `null` until then. */
+  private[runtime] def interpreter: Interpreter[F] = _interpreter
+
+  /** The orchestrator bound to this context via [[bind]]; `null` until then. */
+  private[runtime] def orchestrator: Orchestrator[F] = _orchestrator
+
   /** Binds `scheduler` to this context and creates the built-in system processes. Must run before [[Scheduler.start]].
     */
   def bind(scheduler: Scheduler[F]): F[Unit] =
     effect.delay {
+      require(_scheduler == null, "the scheduler is already bound")
       _scheduler = scheduler
     } >> createSysProcesses
+
+  /** Binds `interpreter` to this context. Must run before [[Scheduler.start]]. */
+  def bind(interpreter: Interpreter[F]): F[Unit] =
+    effect.delay {
+      require(_interpreter == null, "the interpreter is already bound")
+      _interpreter = interpreter
+    }
+
+  /** Binds `orchestrator` to this context. Must run before the first event is sent. */
+  def bind(orchestrator: Orchestrator[F]): F[Unit] =
+    effect.delay {
+      require(_orchestrator == null, "the orchestrator is already bound")
+      _orchestrator = orchestrator
+    }
 
   private[runtime] def createSysProcesses: F[Unit] =
     for
@@ -156,17 +165,10 @@ class Context[F[_]](
       _            <- effect.delay(states.foreach(state => processes.put(state.process.ref, state)))
     yield ()
 
-  /** Submits a [[Scheduler.Task]] for execution. Equivalent to calling the scheduler directly but kept here so user
-    * code can route everything through the context.
-    */
-  def schedule(task: Task[F]): F[SubmissionResult] =
-    if (replaying) {
-      task match {
-        case d @ Deliver(_) => effect.delay(pendingDeliveries.add(d)).as(Ok)
-      }
-    } else {
-      scheduler.submit(task)
-    }
+  /** Sends `envelope` to its receiver. A send made while the application replays its journal waits until it is live. */
+  def send(envelope: Envelope, position: Option[EffectKey]): F[SubmissionResult] =
+    if replaying then effect.delay(pendingDeliveries.add(Deliver(envelope, None, position))).as(Ok)
+    else orchestrator.deliver(envelope, position)
 
   /** Registers `child` under `parent` in the supervision graph. The child receives a fresh [[ProcessState]] (mailbox,
     * locks) and is wired into the [[Context]] but does not automatically receive lifecycle events - see
@@ -178,6 +180,14 @@ class Context[F[_]](
     *   if `parent` is not registered.
     */
   def register(parent: ProcessRef.Unknown, child: Process[F, ?]): F[ProcessRef.Unknown] =
+    register(parent, child, None)
+
+  /** Registers `child` from the handler of the stored event `eventSeq`, or from anywhere else when it is None. */
+  private[runtime] def register(
+      parent: ProcessRef.Unknown,
+      child: Process[F, ?],
+      eventSeq: Option[Long]
+  ): F[ProcessRef.Unknown] =
     effect.suspend {
       val parentState = processes.get(parent)
       if parentState == null then
@@ -192,7 +202,8 @@ class Context[F[_]](
                   throw new IllegalStateException(s"duplicated process. ref = ${child.ref}")
               }
               .flatMap { _ =>
-                recordRegistration(parentState.process, child.ref)
+                orchestrator
+                  .recordRegistration(parent, child.ref, eventSeq)
                   .handleErrorWith { error =>
                     effect.delay(processes.remove(child.ref, state)).flatMap(_ => effect.raiseError(error))
                   } >> effect.delay {
@@ -217,28 +228,6 @@ class Context[F[_]](
           )
         case Some(_) => effect.pure(())
 
-  private def recordRegistration(parent: Process[F, ?], child: ProcessRef.Unknown): F[Unit] =
-    if replaying then effect.pure(())
-    else
-      deliveryJournal match
-        case None    => effect.pure(())
-        case Some(_) =>
-          effect.delay(Envelope(ProcessRef.SystemRef, Registered(child), parent.ref)).flatMap { envelope =>
-            encodeEvent(Registered(child), RegisteredEventCodec).flatMap { encoded =>
-              admit(
-                JournalDraft(
-                  envelope.id,
-                  envelope.sender,
-                  envelope.receiver,
-                  envelope.cause,
-                  encoded,
-                  parent.version,
-                  io.parapet.journal.JournalEntry.Kind.Registration
-                )
-              )
-            }.void
-          }
-
   /** Direct children of `parent` in the supervision graph. */
   def child(parent: ProcessRef.Unknown): Vector[ProcessRef.Unknown] =
     graph.getOrDefault(parent, ListBuffer.empty).toVector
@@ -246,7 +235,14 @@ class Context[F[_]](
   /** Registers a child and schedules [[io.parapet.Event.Initialize]] followed by [[io.parapet.Event.Start]].
     */
   def registerAndStart(parent: ProcessRef.Unknown, process: Process[F, ?]): F[SubmissionResult] =
-    register(parent, process) >> sendLifecycleEvent(process.ref, Initialize) >> sendStartEvent(process.ref)
+    registerAndStart(parent, process, None)
+
+  private[runtime] def registerAndStart(
+      parent: ProcessRef.Unknown,
+      process: Process[F, ?],
+      eventSeq: Option[Long]
+  ): F[SubmissionResult] =
+    register(parent, process, eventSeq) >> sendLifecycleEvent(process.ref, Initialize) >> sendStartEvent(process.ref)
 
   private[parapet] def sendStartEvent(processRef: ProcessRef.Unknown): F[SubmissionResult] =
     sendLifecycleEvent(processRef, Start)
@@ -255,7 +251,7 @@ class Context[F[_]](
       processRef: ProcessRef.Unknown,
       event: Event.SystemEvent
   ): F[SubmissionResult] =
-    scheduler.submit(Deliver(Envelope(ProcessRef.SystemRef, event, processRef)))
+    effect.suspend(orchestrator.deliver(Envelope(ProcessRef.SystemRef, event, processRef), None))
 
   /** Registers a batch of root processes and schedules [[io.parapet.Event.Initialize]] followed by
     * [[io.parapet.Event.Start]].
@@ -281,8 +277,12 @@ class Context[F[_]](
       effect.delay {
         bootMode = BootMode.Live
       } >> Monad.sequence(getProcesses.map(process => sendStartEvent(process.ref))).void >>
-      Monad.sequenceDiscard(pendingDeliveries.asScala.toList.map(scheduler.submit(_).void)) >>
-      effect.delay(pendingDeliveries.clear())
+      recovery.deliverWaiting() >>
+      Monad.sequenceDiscard(
+        pendingDeliveries.asScala.toList.map(task => orchestrator.deliver(task.envelope, task.position).void)
+      ) >>
+      effect.delay(pendingDeliveries.clear()) >>
+      recovery.recordInterrupted()
 
   /** Durable journal delivery-sequence high-water, if any; seeds the delivery counter at boot. */
   private[parapet] def journalMaxSeq: F[Option[Long]] = deliveryJournal.fold(effect.pure(Option.empty[Long]))(_.maxSeq)
@@ -314,15 +314,18 @@ class Context[F[_]](
       case Some(state) => state.terminate
       case None        => effect.pure(false)
 
-  /** Removes the process from the registry and detaches it from its parent in the supervision graph. Returns `true` if
-    * a process was actually removed.
+  /** Removes the process and all its descendants from the registry and from the supervision graph. It does not stop
+    * them. Returns `true` if the process was registered.
     */
   def remove(ref: ProcessRef.Unknown): F[Boolean] =
-    effect.delay {
-      val parent = parents.remove(ref)
-      if parent != null then graph.computeIfPresent(parent, (_, values) => values -= ref)
-      processes.remove(ref) != null
-    }
+    effect.delay(removeWithChildren(ref))
+
+  private def removeWithChildren(ref: ProcessRef.Unknown): Boolean =
+    val children = graph.remove(ref)
+    if children != null then children.toList.foreach(removeWithChildren)
+    val parent = parents.remove(ref)
+    if parent != null then graph.computeIfPresent(parent, (_, values) => values -= ref)
+    processes.remove(ref) != null
 
 /** Factory and inner types supporting [[Context]]. */
 object Context:
@@ -408,11 +411,14 @@ object Context:
     *   the user-defined behavior.
     * @param terminationSignal
     *   fires once when the process is fully torn down; awaited by supervision logic and external callers.
+    * @param mailboxLock
+    *   held while an event is stored in the journal and put into the mailbox, so both have the same order.
     */
   final class ProcessState[F[_]](
       queue: TaskQueue[F],
       val process: Process[F, ?],
       val terminationSignal: Deferred[F, Unit],
+      val mailboxLock: Lock[F],
       clock: Clock
   )(using effect: Effect[F]):
 
@@ -510,12 +516,13 @@ object Context:
 
   /** Per-process snapshot-cadence counters that drive snapshots creation speed.
     *
-    * Not thread-safe.
+    * Changed only by the worker that holds the lock of the process. [[due]] can also be called without that lock, but
+    * the answer may be old by then, so the worker checks it again.
     */
   final class CheckpointTracker(clock: Clock):
-    private var eventsSinceSnapshot = 0
-    private var lastSeq             = 0L
-    private var lastSnapshotNanos   = Long.MinValue
+    @volatile private var eventsSinceSnapshot = 0
+    private var lastSeq                       = 0L
+    @volatile private var lastSnapshotNanos   = Long.MinValue
 
     /** Sets the snapshot boundary of a restored state, before any delivery is consumed. */
     def initLastSeq(seq: Long): Unit = {
@@ -594,17 +601,20 @@ object Context:
         }
 
     /** Builds a fresh [[ProcessState]], honoring the process's overridden mailbox size or falling back to the global
-      * default.
+      * default. The mailbox of a process whose events are stored has no limit: a stored event cannot be refused.
       */
     def apply[F[_]](process: Process[F, ?], config: ParConfig, clock: Clock)(using
         effect: Effect[F]
     ): F[ProcessState[F]] =
       val processBufferSize =
-        if process.bufferSize != -1 then process.bufferSize else config.processBufferSize
+        if config.journal.enabled && process.isInstanceOf[Replayable] then -1
+        else if process.bufferSize != -1 then process.bufferSize
+        else config.processBufferSize
 
       for
         queue <-
-          if processBufferSize == -1 then Queue.unbounded[F, Task[F]]()
-          else Queue.bounded[F, Task[F]](processBufferSize, ChannelType.SPSC)
+          if processBufferSize == -1 then Queue.unbounded[F, Task[F]]
+          else Queue.bounded[F, Task[F]](processBufferSize)
         terminationSignal <- Deferred[F, Unit]()
-      yield new ProcessState[F](queue, process, terminationSignal, clock)
+        mailboxLock       <- Lock[F]()
+      yield new ProcessState[F](queue, process, terminationSignal, mailboxLock, clock)

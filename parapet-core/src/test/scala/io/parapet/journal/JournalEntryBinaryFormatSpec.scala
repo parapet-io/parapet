@@ -17,29 +17,40 @@ class JournalEntryBinaryFormatSpec extends AnyFunSuite:
       id: Long = 0L,
       cause: Long = 0L,
       event: String = "event",
-      processVersion: Long = 1L,
-      kind: JournalEntry.Kind = JournalEntry.Kind.Event
-  ) =
-    JournalEntry(seq, id, sender, receiver, cause, event.getBytes(UTF_8), processVersion, kind)
+      processVersion: Long = 1L
+  ): JournalEntry =
+    JournalEntry.Stored(
+      seq,
+      id,
+      sender,
+      receiver,
+      cause,
+      event.getBytes(UTF_8),
+      processVersion,
+      position = None
+    )
 
   private def sameAs(a: JournalEntry, b: JournalEntry): Unit =
-    a.seq shouldBe b.seq
-    a.id shouldBe b.id
-    a.sender shouldBe b.sender
-    a.receiver shouldBe b.receiver
-    a.cause shouldBe b.cause
-    a.event.toVector shouldBe b.event.toVector
-    a.processVersion shouldBe b.processVersion
-    a.kind shouldBe b.kind
+    (a, b) match
+      case (a: JournalEntry.Stored, b: JournalEntry.Stored) =>
+        a.event.toVector shouldBe b.event.toVector
+        // Arrays are compared by reference, so the rest is compared with the same array on both sides.
+        a.copy(event = b.event) shouldBe b
+        ()
+      case _ =>
+        a shouldBe b
+        ()
 
   test("encode/decode round-trips one entry") {
     val original = entry(seq = 42L, id = 99L, cause = 7L, event = "hello", processVersion = 5L)
     sameAs(JournalEntryBinaryFormat.decode(JournalEntryBinaryFormat.encode(original)), original)
   }
 
-  test("round-trips runtime registration records independently of payload bytes") {
-    val original = entry(1L, kind = JournalEntry.Kind.Registration)
-    sameAs(JournalEntryBinaryFormat.decode(JournalEntryBinaryFormat.encode(original)), original)
+  test("round-trips the records that hold no event") {
+    val registered = JournalEntry.ChildRegistered(2L, parent = sender, child = receiver, eventSeq = 1L)
+    val processed  = JournalEntry.Processed(3L, sender, eventSeq = 1L)
+    sameAs(JournalEntryBinaryFormat.decode(JournalEntryBinaryFormat.encode(registered)), registered)
+    sameAs(JournalEntryBinaryFormat.decode(JournalEntryBinaryFormat.encode(processed)), processed)
   }
 
   test("round-trips an empty event payload") {

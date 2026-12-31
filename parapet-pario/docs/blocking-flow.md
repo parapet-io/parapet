@@ -241,7 +241,7 @@ That means:
 - a failing blocking fiber still unblocks the process
 - `waitForCompletion` can re-raise that failure
 - the scheduler can run its normal error handling path
-- the sender can receive `Failure(...)`
+- an `ask` returns the error; for any other send it goes to the dead letter process
 
 ## Mental model
 

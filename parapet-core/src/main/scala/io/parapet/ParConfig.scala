@@ -11,8 +11,6 @@ import io.parapet.snapshot.SnapshotConfig
   *   default mailbox capacity for processes that don't override [[Process.bufferSize]]; `-1` means unbounded.
   * @param schedulerConfig
   *   [[Scheduler]] tuning (worker thread count, etc.).
-  * @param devMode
-  *   when `true` enables verbose runtime logging useful while developing.
   * @param snapshot
   *   snapshotting / recovery configuration; disabled by default.
   * @param journal
@@ -21,7 +19,6 @@ import io.parapet.snapshot.SnapshotConfig
 final case class ParConfig(
     processBufferSize: Int,
     schedulerConfig: SchedulerConfig,
-    devMode: Boolean = false,
     snapshot: SnapshotConfig = SnapshotConfig.disabled,
     journal: JournalConfig = JournalConfig()
 ):
@@ -32,10 +29,6 @@ final case class ParConfig(
   /** Sets the number of [[Scheduler]] worker threads. */
   def withWorkerCount(value: Int): ParConfig =
     copy(schedulerConfig = schedulerConfig.copy(numberOfWorkers = value))
-
-  /** Enables verbose dev-mode logging. */
-  def withDevMode: ParConfig =
-    copy(devMode = true)
 
   /** Enables snapshotting with data under `dataDir`. */
   def withSnapshots(dataDir: String): ParConfig =

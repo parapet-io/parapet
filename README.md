@@ -15,11 +15,10 @@ final case class Pong(n: Int) extends Event
 class Echo[F[_]](peer: ProcessRef[Ping]) extends Process[F, Ping | Pong]:
   import dsl.*
   override def handle: Receive =
-    case Start                   => Ping(0) ~> peer            // kick things off
-    case Ping(n) if n < 3        => reply(Pong(n + 1))         // reply to sender
-    case Pong(n)                 => eval(println(s"got $n")) ++
-                                    (Ping(n) ~> peer)          // sequential DSL
-    case Failure(_, _, _, error) => eval(println(error))       // failures are events
+    case Start            => Ping(0) ~> peer            // kick things off
+    case Ping(n) if n < 3 => reply(Pong(n + 1))         // reply to sender
+    case Pong(n)          => eval(println(s"got $n")) ++
+                             (Ping(n) ~> peer)          // sequential DSL
 ```
 
 **Documentation, guides, and API reference: [parapet.io](https://parapet.io)**
@@ -36,8 +35,8 @@ class Echo[F[_]](peer: ProcessRef[Ping]) extends Process[F, Ping | Pong]:
   as `parapet-cats-effect`, or provide your own `Effect[F]`, `Parallel[F]`, and scheduler
   runtime instances.
 * **Batteries for distribution.** Pluggable transports (`parapet-net`), protobuf `WireCodec`
-  (`parapet-protocol`), an integration test-kit, bounded mailboxes, first-class failure
-  events, and overridable dead-letter hooks.
+  (`parapet-protocol`), an integration test-kit, bounded mailboxes, and an overridable
+  dead letter process for events that could not be handled.
 * **Recoverable processes.** Opt-in journaling and snapshots: a restarted process is rebuilt by
   replaying its own history.
 

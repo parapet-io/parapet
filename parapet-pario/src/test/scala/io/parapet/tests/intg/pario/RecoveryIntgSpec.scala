@@ -4,7 +4,7 @@ import io.parapet.Event.{Initialize, Restored, Start}
 import io.parapet.{Codec, CodecAvailability, ParConfig, Process, Replayable}
 import io.parapet.effect.ParIO
 import io.parapet.effect.ParIO.given
-import io.parapet.journal.{JournalConfig, JournalEntry, JournalStoreLocal}
+import io.parapet.journal.{EffectReplayPolicy, JournalConfig, JournalEntry, JournalStoreLocal, Recorder}
 import io.parapet.exceptions.RecoveryContractViolation
 import io.parapet.snapshot.{Snapshot, SnapshotConfig, SnapshotManager, SnapshotStorageLocal, Snapshotable}
 import io.parapet.testutils.EventStore
@@ -65,10 +65,11 @@ class RecoveryIntgSpec extends AnyFunSuite with BasicParIOSpec:
       )
     )
 
-    val entries = readJournal(dir)
-    entries.map(_.receiver) shouldBe Vector(parentRef, parentRef, childRef)
-    entries
-      .map(_.kind) shouldBe Vector(JournalEntry.Kind.Event, JournalEntry.Kind.Registration, JournalEntry.Kind.Event)
+    val Vector(spawn: JournalEntry.Stored, registered: JournalEntry.ChildRegistered, add: JournalEntry.Stored) =
+      readJournal(dir).filterNot(_.isInstanceOf[JournalEntry.Processed]): @unchecked
+    spawn.receiver shouldBe parentRef
+    registered shouldBe JournalEntry.ChildRegistered(registered.seq, parentRef, childRef, eventSeq = spawn.seq)
+    add.receiver shouldBe childRef
 
     val store2  = new EventStore[ParIO, Event]
     val parent2 = new Parent(parentRef, childRef, store2, recordChildStart = true)
@@ -109,7 +110,7 @@ class RecoveryIntgSpec extends AnyFunSuite with BasicParIOSpec:
 
     val entries = readJournal(dir)
     val marker  = entries
-      .find(_.kind == JournalEntry.Kind.Registration)
+      .find(_.isInstanceOf[JournalEntry.ChildRegistered])
       .getOrElse(fail("registration marker not recorded"))
     deleteSingleEntrySegment(dir, marker.seq)
 
@@ -152,9 +153,9 @@ class RecoveryIntgSpec extends AnyFunSuite with BasicParIOSpec:
 
     val entries = readJournal(dir)
     val marker  = entries
-      .find(_.kind == JournalEntry.Kind.Registration)
+      .find(_.isInstanceOf[JournalEntry.ChildRegistered])
       .getOrElse(fail("registration marker not recorded"))
-    val childEntry = entries.find(_.receiver == childRef).getOrElse(fail("child delivery not recorded"))
+    val childEntry = storedIn(entries).find(_.receiver == childRef).getOrElse(fail("child delivery not recorded"))
     deleteSingleEntrySegment(dir, marker.seq)
     deleteSingleEntrySegment(dir, childEntry.seq)
 
@@ -427,8 +428,8 @@ class RecoveryIntgSpec extends AnyFunSuite with BasicParIOSpec:
         createApp(ct.pure(Seq(new Counter(ref, store1), driver1)), config0 = config).run
       )
     )
-    val versions = readJournal(dir)
-      .filter(e => e.receiver == ref && e.kind == JournalEntry.Kind.Event)
+    val versions = storedIn(readJournal(dir))
+      .filter(_.receiver == ref)
       .map(e => ByteBuffer.wrap(e.event).getInt())
       .distinct
     versions shouldBe Vector(1)
@@ -445,7 +446,7 @@ class RecoveryIntgSpec extends AnyFunSuite with BasicParIOSpec:
     counter2.count shouldBe 6L
   }
 
-  test("each journal entry holds the version of its receiver") {
+  test("each stored event holds the version of its receiver") {
     val dir       = Files.createTempDirectory("recovery-entry-version")
     val parentRef = ProcessRef[Event]("entry-version-parent")
     val childRef  = ProcessRef[Event]("entry-version-child")
@@ -455,12 +456,9 @@ class RecoveryIntgSpec extends AnyFunSuite with BasicParIOSpec:
     val parent = new Parent(parentRef, childRef, store, version = 3L)
     unsafeRun(store.await(1, createApp(ct.pure(Seq(parent, onStart(Spawn ~> parentRef))), config0 = config).run))
 
-    // The parent's Spawn, the registration of its child, and the child's Add.
-    readJournal(dir).map(entry => (entry.receiver, entry.kind, entry.processVersion)) shouldBe Vector(
-      (parentRef, JournalEntry.Kind.Event, 3L),
-      (parentRef, JournalEntry.Kind.Registration, 3L),
-      (childRef, JournalEntry.Kind.Event, 1L)
-    )
+    // The parent's Spawn and the child's Add.
+    storedIn(readJournal(dir)).map(entry => (entry.receiver, entry.processVersion)) shouldBe
+      Vector((parentRef, 3L), (childRef, 1L))
   }
 
   test("recovery fails before the handler runs when a delivery was recorded at another version") {
@@ -471,7 +469,7 @@ class RecoveryIntgSpec extends AnyFunSuite with BasicParIOSpec:
     val store1 = new EventStore[ParIO, Event]
     val old    = new Counter(ref, store1, version = 2L)
     unsafeRun(store1.await(1, createApp(ct.pure(Seq(old, onStart(Add(1) ~> ref))), config0 = config).run))
-    val Vector(recorded) = readJournal(dir): @unchecked
+    val Vector(recorded) = storedIn(readJournal(dir)): @unchecked
 
     // An upgrade and a rollback are both a mismatch.
     for version <- List(3L, 1L) do
@@ -522,6 +520,94 @@ class RecoveryIntgSpec extends AnyFunSuite with BasicParIOSpec:
     counter2.restoredVersion shouldBe Some(1L)
   }
 
+  private val callerRef = ProcessRef[Event]("rec-caller")
+  private val ledgerRef = ProcessRef[Event]("rec-ledger")
+  private val sentAll   = ProcessRef[Event]("rec-sent-all")
+
+  private def writeAhead(dir: Path, policy: EffectReplayPolicy = EffectReplayPolicy.FailFast): ParConfig =
+    ParConfig.default.copy(journal =
+      JournalConfig(
+        enabled = true,
+        dataDir = dir.toString,
+        batchSize = 1,
+        writeMode = Recorder.WriteMode.WriteAhead,
+        effectReplayPolicy = policy
+      )
+    )
+
+  /** The seqs of the stored events, and the seqs of the events recorded as processed. */
+  private def storedAndProcessed(dir: Path): (Vector[Long], Vector[Long]) =
+    val entries = readJournal(dir)
+    (storedIn(entries).map(_.seq), entries.collect { case processed: JournalEntry.Processed => processed.eventSeq })
+
+  test("events that were still in the mailbox when the application stopped are handled after the restart, once") {
+    val dir = Files.createTempDirectory("recovery-waiting")
+
+    def run(count: Int, config: ParConfig, store: EventStore[ParIO, Event], call: Int => ParIO[Unit])(
+        driver: Process[ParIO, ?]
+    ): Unit =
+      val processes = Seq(new Caller(callerRef, ledgerRef, call), new Ledger(ledgerRef, store), driver)
+      unsafeRun(store.await(count, createApp(ct.pure(processes), config0 = config).run))
+
+    // Run 1: the call for Add(1) does not return, so Add(2) and Add(3) stay in the mailbox.
+    val store1 = new EventStore[ParIO, Event]
+    val sends  = (1 to 3).map(i => Add(i) ~> callerRef).reduce(_ ++ _)
+    run(2, writeAhead(dir), store1, n => ParIO.delay(store1.add(callerRef, Add(n))) >> ParIO.sleep(1.hour))(
+      onStart(sends ++ eval(store1.add(sentAll, Add(0))))
+    )
+    store1.get(callerRef) shouldBe Seq(Add(1))
+    val (stored, processed) = storedAndProcessed(dir)
+    stored should have size 3
+    processed shouldBe empty
+
+    // Run 2: replay runs the interrupted call again, and the other two run live. All three results are sent.
+    val store2 = new EventStore[ParIO, Event]
+    run(6, writeAhead(dir, EffectReplayPolicy.Execute), store2, n => ParIO.delay(store2.add(callerRef, Add(n))))(
+      onStart(unit)
+    )
+    store2.get(callerRef) shouldBe Seq(Add(1), Add(2), Add(3))
+    store2.get(ledgerRef) shouldBe Seq(Acked(1L), Acked(2L), Acked(3L))
+    storedAndProcessed(dir) shouldBe (stored, stored) // nothing is stored twice
+
+    // Run 3: everything is recorded now, so nothing is called or sent again.
+    val store3 = new EventStore[ParIO, Event]
+    run(1, writeAhead(dir), store3, n => ParIO.delay(store3.add(callerRef, Add(n))))(
+      onStart(Acked(0L) ~> ledgerRef)
+    )
+    store3.get(callerRef) shouldBe empty
+    store3.get(ledgerRef) shouldBe Seq(Acked(0L))
+  }
+
+  test("an event the process does not handle is recorded as processed, and replay skips it") {
+    val dir = Files.createTempDirectory("recovery-unmatched")
+
+    def run(driver: Process[ParIO, ?]): Seq[Event] =
+      val store     = new EventStore[ParIO, Event]
+      val processes = Seq(new Caller(callerRef, ledgerRef, _ => ParIO.unit), new Ledger(ledgerRef, store), driver)
+      unsafeRun(store.await(1, createApp(ct.pure(processes), config0 = writeAhead(dir)).run))
+      store.get(ledgerRef)
+
+    run(onStart(Add(0) ~> callerRef ++ Add(5) ~> callerRef)) shouldBe Seq(Acked(5L))
+    val (stored, processed) = storedAndProcessed(dir)
+    stored should have size 2
+    processed.headOption shouldBe stored.headOption
+
+    run(onStart(Add(6) ~> callerRef)) shouldBe Seq(Acked(6L))
+  }
+
+  test("a process whose events are stored accepts more events than its mailbox size") {
+    val dir       = Files.createTempDirectory("recovery-full-mailbox")
+    val count     = 50
+    val store     = new EventStore[ParIO, Event]
+    val processes = Seq(
+      new Caller(callerRef, ledgerRef, _ => ParIO.sleep(1.milli), bufferSize = 1),
+      new Ledger(ledgerRef, store),
+      onStart((1 to count).map(i => Add(i) ~> callerRef).reduce(_ ++ _))
+    )
+    unsafeRun(store.await(count, createApp(ct.pure(processes), config0 = writeAhead(dir)).run))
+    store.get(ledgerRef) shouldBe (1 to count).map(i => Acked(i.toLong))
+  }
+
 object RecoveryIntgSpec:
 
   /** With this limit every entry seals the one before it, so each sealed segment holds one entry. */
@@ -535,6 +621,10 @@ object RecoveryIntgSpec:
     store.open().unsafeRunSync()
     try store.read(0L).unsafeRunSync()
     finally store.close().unsafeRunSync()
+
+  /** The events in `entries`, without the other records. */
+  private def storedIn(entries: Vector[JournalEntry]): Vector[JournalEntry.Stored] =
+    entries.collect { case stored: JournalEntry.Stored => stored }
 
   final case class Add(n: Int)                  extends Event
   final case class Acked(count: Long)           extends Event
@@ -675,6 +765,29 @@ object RecoveryIntgSpec:
       case Restored   => if recordRestored then eval(store.add(ref, RestoredWith(count))) else unit
       case Start      => if recordStart then eval(store.add(ref, StartedWith(count))) else unit
       case Add(n)     => eval { count += n; if recordAcked then store.add(ref, Acked(count)) }
+
+  /** Runs `call` for each `Add(n)`, then sends `Acked(n)` to `ledger`. It does not handle an `Add` of zero. */
+  final class Caller(
+      override val ref: ProcessRef[Event],
+      ledger: ProcessRef[Event],
+      call: Int => ParIO[Unit],
+      override val bufferSize: Int = -1
+  )(using CodecAvailability[Add])
+      extends Process[ParIO, Add]
+      with Replayable:
+
+    import dsl.*
+
+    def handle: Receive =
+      case Add(n) if n > 0 => suspend(call(n)) ++ Acked(n.toLong) ~> ledger
+
+  /** Records every `Acked` it gets. It is not replayable, so after a restart it has only what is sent again. */
+  final class Ledger(override val ref: ProcessRef[Event], store: EventStore[ParIO, Event])
+      extends Process[ParIO, Acked]:
+
+    import dsl.*
+
+    def handle: Receive = { case acked: Acked => eval(store.add(ref, acked)) }
 
   /** Relays each `Emit(n)` as an `Add(n)` to a fixed child - a sender whose send is exercised during replay. */
   final class Relay(

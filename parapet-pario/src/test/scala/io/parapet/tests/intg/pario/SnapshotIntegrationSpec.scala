@@ -12,7 +12,8 @@ import org.scalatest.funsuite.AnyFunSuite
 import org.scalatest.matchers.should.Matchers.*
 
 import java.nio.ByteBuffer
-import java.nio.file.Files
+import java.nio.file.{Files, Path}
+import scala.concurrent.duration.DurationInt
 
 /** End-to-end: with snapshotting enabled, the scheduler snapshots a [[Snapshotable]] process to disk as it consumes
   * deliveries. Runs on the real ParIO runtime (the background snapshot writer needs a real fiber).
@@ -76,6 +77,49 @@ class SnapshotIntegrationSpec extends AnyFunSuite with BasicParIOSpec:
     run2Id should be > run1Id // ids continued past the previous run
   }
 
+  test("a process that gets events slowly is snapshotted once per interval, and not after each event") {
+    val dir        = Files.createTempDirectory("snapshot-interval")
+    val counterRef = ProcessRef[Event]("snap-interval-counter")
+    val store      = new EventStore[ParIO, Event]
+    val config     = ParConfig.default.copy(
+      snapshot = SnapshotConfig(enabled = true, dataDir = dir.toString, maxSnapshotIntervalMillis = 500)
+    )
+
+    // The counter gets no event after the last Add, so only the timer can take the snapshot.
+    val driver = onStart(
+      (1 to 5).map(i => Add(i) ~> counterRef ++ delay(20.millis)).reduce(_ ++ _) ++
+        delay(1.second) ++ eval(store.add(counterRef, Probe))
+    )
+    unsafeRun(store.await(6, createApp(ct.pure(Seq(new Counter(counterRef, store), driver)), config0 = config).run))
+
+    snapshots(dir, counterRef) shouldBe Seq(15L)
+  }
+
+  test("maxEventsPerSnapshot counts for a process whose handlers fork") {
+    val dir        = Files.createTempDirectory("snapshot-forks")
+    val counterRef = ProcessRef[Event]("snap-fork-counter")
+    val store      = new EventStore[ParIO, Event]
+    val config     = ParConfig.default.copy(
+      snapshot =
+        SnapshotConfig(enabled = true, dataDir = dir.toString, maxEventsPerSnapshot = 10, maxSnapshotIntervalMillis = 0)
+    )
+
+    val counter = new Counter(counterRef, store, forks = true)
+    val driver  = onStart((1 to 100).map(_ => Add(1) ~> counterRef).reduce(_ ++ _))
+    unsafeRun(store.await(100, createApp(ct.pure(Seq(counter, driver)), config0 = config).run))
+
+    // Start is the first of the 101 events.
+    snapshots(dir, counterRef) shouldBe (9L to 99L by 10L)
+  }
+
+  /** The counts in all snapshots of `ref`, the oldest first. */
+  private def snapshots(dir: Path, ref: ProcessRef[Event]): Seq[Long] =
+    val storage = new SnapshotStorageLocal[ParIO](SnapshotStorageLocal.Config(dir))
+    val latest  = storage.latest(ref).unsafeRunSync().fold(0L)(_.metadata.id)
+    (1L to latest).map(id =>
+      decodeCount(storage.read(ref, id).unsafeRunSync().getOrElse(fail(s"no snapshot $id")).data)
+    )
+
 object SnapshotIntegrationSpec:
 
   final case class Add(n: Int)               extends Event
@@ -91,7 +135,8 @@ object SnapshotIntegrationSpec:
   final class Counter(
       override val ref: ProcessRef[Event],
       store: EventStore[ParIO, Event],
-      recordStart: Boolean = false
+      recordStart: Boolean = false,
+      forks: Boolean = false
   ) extends Process[ParIO, Event]
       with Snapshotable:
 
@@ -105,5 +150,6 @@ object SnapshotIntegrationSpec:
     def handle: Receive =
       case Start    => if recordStart then eval(store.add(ref, StartedWith(count))) else unit
       case Restored => eval(store.add(ref, RestoredWith(count)))
-      case Add(n)   => eval { count += n; store.add(ref, Acked(count)) }
-      case Probe    => eval(store.add(ref, Acked(count)))
+      case Add(n)   =>
+        eval { count += n; store.add(ref, Acked(count)) } ++ (if forks then fork(delay(1.millis)).void else unit)
+      case Probe => eval(store.add(ref, Acked(count)))

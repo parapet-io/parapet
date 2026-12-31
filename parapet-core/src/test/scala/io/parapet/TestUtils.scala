@@ -3,7 +3,10 @@ package io.parapet
 import io.parapet.dsl.Dsl.*
 import io.parapet.effect.{Effect, EffectFiber, Monad, Outcome, Parallel, Poll}
 import io.parapet.runtime.*
-import io.parapet.runtime.Scheduler.{Deliver, SubmissionResult, Task}
+import io.parapet.journal.effect.EffectKey
+import io.parapet.runtime.Context.ProcessState
+import io.parapet.runtime.Orchestrator.SubmissionResult
+import io.parapet.runtime.Scheduler.Deliver
 import io.parapet.{ParConfig, ProcessRef}
 
 import java.util.concurrent.CancellationException
@@ -131,16 +134,19 @@ object TestUtils:
     private val scheduler: Scheduler[TestIO] = new Scheduler[TestIO]:
       def start: TestIO[Unit] = TestIO.unit
 
-      def submit(task: Task[TestIO]): TestIO[SubmissionResult] = task match
-        case Deliver(env) => TestIO.delay { captured += env; Scheduler.Ok }
-        case _            => TestIO.pure(Scheduler.Ok)
+      def maybeSignal(processState: ProcessState[TestIO], task: Deliver[TestIO]): TestIO[Unit] = TestIO.unit
 
     val context: Context[TestIO] =
       Context[TestIO](ParConfig.default, EventTransformers.empty).unsafeRun()
 
+    private val orchestrator: Orchestrator[TestIO] = new Orchestrator[TestIO](context):
+      override def deliver(envelope: Envelope, position: Option[EffectKey]): TestIO[SubmissionResult] =
+        TestIO.delay { captured += envelope; Orchestrator.Ok }
+
+    context.bind(orchestrator).unsafeRun()
     context.bind(scheduler).unsafeRun() // creates the built-in Noop under ProcessRef.NoopRef
 
-    captured.clear() // drop any boot-time envelopes captured by the stub scheduler
+    captured.clear() // drop any boot-time envelopes captured by the stub orchestrator
 
     private val impl = DslInterpreter[TestIO](context)
 

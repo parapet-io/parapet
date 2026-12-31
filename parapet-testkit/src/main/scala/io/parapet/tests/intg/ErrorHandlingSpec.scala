@@ -10,6 +10,8 @@ import org.scalatest.OptionValues._
 import org.scalatest.matchers.should.Matchers._
 import org.scalatest.wordspec.AnyWordSpec
 
+import scala.concurrent.duration.DurationInt
+
 abstract class ErrorHandlingSpec[F[_]] extends AnyWordSpec with IntegrationSpec[F] {
 
   import dsl._
@@ -46,7 +48,7 @@ abstract class ErrorHandlingSpec[F[_]] extends AnyWordSpec with IntegrationSpec[
 
   "System" when {
     "process doesn't have error handling" should {
-      "send Failure event to dead letter" in {
+      "send the error to dead letter" in {
         val eventStore = new EventStore[F, DeadLetter]
         val deadLetter = new DeadLetterProcess[F] {
           def handle: Receive = { case f: DeadLetter =>
@@ -76,10 +78,11 @@ abstract class ErrorHandlingSpec[F[_]] extends AnyWordSpec with IntegrationSpec[
   }
 
   "System" when {
-    "process failed to handle Failure event" should {
-      "send Failure event to dead letter" in {
-        val eventStore = new EventStore[F, DeadLetter]
-        val deadLetter = new DeadLetterProcess[F] {
+    "the sender accepts every event" should {
+      "send the error to dead letter and not to the sender" in {
+        val eventStore   = new EventStore[F, DeadLetter]
+        val clientEvents = new EventStore[F, Event]
+        val deadLetter   = new DeadLetterProcess[F] {
           def handle: Receive = { case f: DeadLetter =>
             eval(eventStore.add(ref, f))
           }
@@ -91,8 +94,8 @@ abstract class ErrorHandlingSpec[F[_]] extends AnyWordSpec with IntegrationSpec[
         }
         val client = new Process[F, Event] {
           def handle: Receive = {
-            case Start      => Request ~> server
-            case _: Failure => eval(throw new RuntimeException("client failed to handle error"))
+            case Start => Request ~> server
+            case event => eval(clientEvents.add(ref, event))
           }
         }
 
@@ -102,6 +105,67 @@ abstract class ErrorHandlingSpec[F[_]] extends AnyWordSpec with IntegrationSpec[
         eventStore.get(deadLetter.ref).headOption.value should matchPattern {
           case DeadLetter(client.`ref`, Request, server.`ref`, _: EventHandlingException) =>
         }
+        clientEvents.get(client.ref).collect { case failure: Failure => failure } shouldBe empty
+      }
+    }
+  }
+
+  "System" when {
+    "a handler or a guard throws an exception directly" should {
+      "send the error to dead letter and go on" in {
+        val eventStore = new EventStore[F, Event]
+        val deadLetter = new DeadLetterProcess[F] {
+          def handle: Receive = { case f: DeadLetter => eval(eventStore.add(ref, f)) }
+        }
+        val server = new Process[F, Event] {
+          def handle: Receive = {
+            case ThrowInHandler        => throw new RuntimeException("handler")
+            case ThrowInGuard if check => unit
+            case Request               => eval(eventStore.add(ref, Request))
+          }
+
+          private def check: Boolean = throw new RuntimeException("guard")
+        }
+        val client = new Process[F, Event] {
+          def handle: Receive = { case Start =>
+            ThrowInHandler ~> server ++ ThrowInGuard ~> server ++ Request ~> server
+          }
+        }
+
+        unsafeRun(eventStore.await(3, createApp(ct.pure(Seq(client, server)), Some(ct.pure(deadLetter))).run))
+
+        eventStore.get(server.ref) shouldBe Seq(Request)
+        eventStore.get(deadLetter.ref) should matchPattern {
+          case Seq(
+                DeadLetter(client.`ref`, ThrowInHandler, server.`ref`, _: EventHandlingException),
+                DeadLetter(client.`ref`, ThrowInGuard, server.`ref`, _: EventHandlingException)
+              ) =>
+        }
+      }
+    }
+  }
+
+  "System" when {
+    "the dead letter process fails" should {
+      "not send the event to it again" in {
+        val eventStore = new EventStore[F, DeadLetter]
+        val deadLetter = new DeadLetterProcess[F] {
+          def handle: Receive = { case f: DeadLetter =>
+            eval(eventStore.add(ref, f)) ++ eval(throw new RuntimeException("dead letter is down"))
+          }
+        }
+        val faultyServer = createFaultyServer[F]
+        val client       = new Process[F, Event] {
+          def handle: Receive = { case Start =>
+            Request ~> faultyServer ++ delay(200.millis) ++ Request ~> faultyServer
+          }
+        }
+
+        unsafeRun(
+          eventStore.await(2, createApp(ct.pure(Seq(client, faultyServer)), Some(ct.pure(deadLetter))).run)
+        )
+
+        eventStore.get(deadLetter.ref).map(_.event) shouldBe Seq(Request, Request)
       }
     }
   }
@@ -120,5 +184,9 @@ object ErrorHandlingSpec {
   }
 
   object Request extends Event
+
+  object ThrowInHandler extends Event
+
+  object ThrowInGuard extends Event
 
 }

@@ -162,18 +162,23 @@ trait ParApp[F[_]] extends FlowSyntax[F]:
         snapshotStorage = Option.when(config.snapshot.enabled)(snapshotStorage),
         journalStorage = Option.when(config.journal.enabled)(journalStorage)
       )
-      interp = interpreter(context)
-      scheduler <- Scheduler(config.schedulerConfig, context, interp)
+      interp       = interpreter(context)
+      orchestrator = new Orchestrator(context)
+      scheduler <- Scheduler(config.schedulerConfig, context)
       application =
         for
           // The journals start first: the guarantee below closes them however the application ends, and only a
           // started journal can close.
           _                 <- context.deliveryJournal.map(_.start).getOrElse(effect.pure(()))
           _                 <- context.effectJournal.map(_.start).getOrElse(effect.pure(()))
+          _                 <- context.bind(interp)
+          _                 <- context.bind(orchestrator)
           _                 <- context.bind(scheduler)
           deadLetterProcess <- deadLetter
           _                 <- context.boot(ps.toList :+ deadLetterProcess, interp)
-          _                 <- scheduler.start
+          // The scheduler returns only when the application stops, so this starts before it.
+          snapshots <- effect.start(orchestrator.run)
+          _         <- effect.guarantee(scheduler.start)(snapshots.cancel)
         yield ()
       _ <- effect.guarantee(application)(context.stopJournal)
     yield ()

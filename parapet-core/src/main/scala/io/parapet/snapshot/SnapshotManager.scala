@@ -186,7 +186,7 @@ object SnapshotManager:
       clock: Clock = Clock(),
       queueCapacity: Int = DefaultQueueCapacity
   )(using effect: Effect[F]): F[SnapshotManager[F]] =
-    Queue.bounded[F, Item[F]](queueCapacity, Queue.ChannelType.MPSC).flatMap { queue =>
+    Queue.bounded[F, Item[F]](queueCapacity).flatMap { queue =>
       val manager = new SnapshotManager[F](storage, clock, queue)
       manager.startWorker().as(manager)
     }

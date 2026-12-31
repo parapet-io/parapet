@@ -14,7 +14,7 @@ class DeliveryLogSpec extends AnyFunSuite:
   private val process = ProcessRef[Event]("a")
 
   private def entry(seq: Long, id: Long, cause: Long = 0L, processVersion: Long = 1L): JournalEntry =
-    JournalEntry(seq, id, process, process, cause, s"e$seq".getBytes(UTF_8), processVersion)
+    JournalEntry.Stored(seq, id, process, process, cause, s"e$seq".getBytes(UTF_8), processVersion, position = None)
 
   private def newDirectory(): Path = Files.createTempDirectory("delivery-log-spec")
 
@@ -46,8 +46,9 @@ class DeliveryLogSpec extends AnyFunSuite:
       val segment = log.readSegment(path).get
       segment.header shouldBe DeliveryLog.Header(id = 7L, seq = 3L)
       segment.entries.map(_.seq) shouldBe List(3L, 4L, 6L)
-      segment.entries.map(_.processVersion) shouldBe List(1L, 1L, 2L)
-      new String(segment.entries.head.event, UTF_8) shouldBe "e3"
+      val stored = segment.entries.collect { case stored: JournalEntry.Stored => stored }
+      stored.map(_.processVersion) shouldBe List(1L, 1L, 2L)
+      new String(stored.head.event, UTF_8) shouldBe "e3"
     finally log.close()
   }
 

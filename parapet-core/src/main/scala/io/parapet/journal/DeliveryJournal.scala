@@ -22,7 +22,7 @@ final class DeliveryJournal[F[_]] private (
 
   import DeliveryJournal.*
 
-  private val recorder = Recorder[F, JournalDraft](
+  private val recorder = Recorder[F, JournalEntry](
     new DeliverySink[F](store),
     Recorder.Config(
       startId = startSeq,
@@ -34,10 +34,10 @@ final class DeliveryJournal[F[_]] private (
 
   /** Establishes the delivery's global position and admits it under the configured write mode.
     *
-    * The journal keeps a reference to `draft.event` until the delivery is written, so the array must not change after
-    * this call.
+    * `entry` is stored with the `seq` assigned here, whatever `seq` it holds. The journal keeps a reference to its
+    * event until it is written, so the array must not change after this call.
     */
-  private[parapet] def admit(draft: JournalDraft): F[Long] = recorder.admit(draft)
+  private[parapet] def admit(entry: JournalEntry): F[Long] = recorder.admit(entry)
 
   /** Starts the recorder, which publishes admitted deliveries until [[close]]. A journal is started once. */
   private[parapet] def start: F[Unit] = recorder.start
@@ -69,24 +69,17 @@ final class DeliveryJournal[F[_]] private (
 object DeliveryJournal:
 
   final private class DeliverySink[F[_]](store: JournalStore[F])(using effect: Effect[F])
-      extends Recorder.Sink[F, JournalDraft]:
+      extends Recorder.Sink[F, JournalEntry]:
 
     /** Publishes recorder entries to the journal store in recorder order. */
-    def append(entries: Vector[Recorder.Entry[JournalDraft]]): F[Unit] =
+    def append(entries: Vector[Recorder.Entry[JournalEntry]]): F[Unit] =
       effect
         .delay {
           entries.map { entry =>
-            val draft = entry.data
-            JournalEntry(
-              entry.id,
-              draft.id,
-              draft.sender,
-              draft.receiver,
-              draft.cause,
-              draft.event,
-              draft.processVersion,
-              draft.kind
-            )
+            entry.data match
+              case stored: JournalEntry.Stored              => stored.copy(seq = entry.id)
+              case registered: JournalEntry.ChildRegistered => registered.copy(seq = entry.id)
+              case processed: JournalEntry.Processed        => processed.copy(seq = entry.id)
           }
         }
         .flatMap(store.append)

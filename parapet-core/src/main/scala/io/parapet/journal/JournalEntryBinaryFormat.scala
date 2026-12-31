@@ -1,9 +1,8 @@
 package io.parapet.journal
 
-import io.parapet.{Event, ProcessRef}
+import io.parapet.Codec
 
 import java.nio.ByteBuffer
-import java.nio.charset.StandardCharsets.UTF_8
 import java.util.zip.CRC32
 
 /** The on-disk byte layout of a [[JournalEntry]].
@@ -13,14 +12,7 @@ import java.util.zip.CRC32
   * [magic "PJRN": Int][format version: Short]
   * [payload length: Int][payload][crc32(payload): Int]
   *
-  * payload = [seq: Long]
-  *           [id: Long]
-  *           [sender length: Int][sender bytes]
-  *           [receiver length: Int][receiver bytes]
-  *           [cause: Long]
-  *           [process version: Long]
-  *           [record kind: Int]
-  *           [event length: Int][event bytes]
+  * payload = the entry, encoded by its [[Codec]]
   * }}}
   */
 object JournalEntryBinaryFormat:
@@ -34,7 +26,6 @@ object JournalEntryBinaryFormat:
   private val MagicSize    = java.lang.Integer.BYTES
   private val VersionSize  = java.lang.Short.BYTES
   private val IntSize      = java.lang.Integer.BYTES
-  private val LongSize     = java.lang.Long.BYTES
   private val ChecksumSize = java.lang.Integer.BYTES
   private val HeaderSize   = MagicSize + VersionSize
 
@@ -80,42 +71,12 @@ object JournalEntryBinaryFormat:
     decodePayload(payload)
 
   private def encodePayload(entry: JournalEntry): Array[Byte] =
-    val sender   = entry.sender.value.getBytes(UTF_8)
-    val receiver = entry.receiver.value.getBytes(UTF_8)
-    val buf      = ByteBuffer.allocate(
-      LongSize + LongSize + (IntSize + sender.length) + (IntSize + receiver.length) + LongSize +
-        LongSize + IntSize + (IntSize + entry.event.length)
-    )
-    buf.putLong(entry.seq)
-    buf.putLong(entry.id)
-    buf.putInt(sender.length)
-    buf.put(sender)
-    buf.putInt(receiver.length)
-    buf.put(receiver)
-    buf.putLong(entry.cause)
-    buf.putLong(entry.processVersion)
-    buf.putInt(entry.kind.id)
-    buf.putInt(entry.event.length)
-    buf.put(entry.event)
-    buf.array()
+    summon[Codec[JournalEntry]].encode(entry).get
 
   private def decodePayload(bytes: Array[Byte]): JournalEntry =
-    val buf      = ByteBuffer.wrap(bytes)
-    val seq      = readLong(buf, "seq")
-    val id       = readLong(buf, "id")
-    val sender   = readRef(readBytes(buf, "sender"), "sender")
-    val receiver = readRef(readBytes(buf, "receiver"), "receiver")
-    val cause    = readLong(buf, "cause")
-    val version  = readLong(buf, "process version")
-    val kindId   = readInt(buf, "kind")
-    check(kindId == 0 || kindId == 1, s"unknown journal entry kind: $kindId")
-    val event = readBytes(buf, "event")
-    check(!buf.hasRemaining, "trailing bytes in payload")
-    JournalEntry(seq, id, sender, receiver, cause, event, version, JournalEntry.Kind.fromId(kindId))
-
-  private def readRef(bytes: Array[Byte], name: String): ProcessRef.Unknown =
-    check(bytes.nonEmpty, s"empty $name ref")
-    ProcessRef[Event](new String(bytes, UTF_8))
+    summon[Codec[JournalEntry]]
+      .decode(bytes)
+      .fold(error => throw new CorruptEntryException(s"invalid payload: $error"), identity)
 
   /** Reads a `[length: Int][bytes]` chunk, bounds-checking the length before allocating. */
   private def readBytes(buf: ByteBuffer, name: String): Array[Byte] =
@@ -128,10 +89,6 @@ object JournalEntryBinaryFormat:
   private def readInt(buf: ByteBuffer, name: String): Int =
     check(buf.remaining() >= IntSize, s"truncated $name")
     buf.getInt()
-
-  private def readLong(buf: ByteBuffer, name: String): Long =
-    check(buf.remaining() >= LongSize, s"truncated $name")
-    buf.getLong()
 
   // getValue returns Long only because Java lacks an unsigned int; the checksum itself is 32 bits
   private def crc32(bytes: Array[Byte]): Int =

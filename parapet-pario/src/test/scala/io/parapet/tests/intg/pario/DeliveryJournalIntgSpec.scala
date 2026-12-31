@@ -2,16 +2,9 @@ package io.parapet.tests.intg.pario
 
 import io.parapet.effect.ParIO
 import io.parapet.effect.ParIO.given
-import io.parapet.journal.{
-  DeliveryJournal,
-  JournalConfig,
-  JournalDraft,
-  JournalEntry,
-  JournalStore,
-  JournalStoreLocal,
-  Recorder
-}
-import io.parapet.{Codec, Event, ProcessRef}
+import io.parapet.journal.{DeliveryJournal, JournalConfig, JournalEntry, JournalStore, JournalStoreLocal, Recorder}
+import io.parapet.runtime.{Context, DslInterpreter, Envelope, EventTransformers, Orchestrator, Scheduler}
+import io.parapet.{Codec, CodecAvailability, DeadLetterProcess, Event, ParConfig, Process, ProcessRef, Replayable}
 import org.scalatest.funsuite.AnyFunSuite
 import org.scalatest.matchers.should.Matchers.*
 
@@ -33,8 +26,13 @@ class DeliveryJournalIntgSpec extends AnyFunSuite:
 
   extension [A](fa: ParIO[A]) private def run(): A = fa.unsafeRunSync()
 
-  private def draft(id: Long): JournalDraft =
-    JournalDraft(id, ref, ref, 0L, ECodec.encode(E(id)).get, processVersion = 1L)
+  private def draft(id: Long): JournalEntry = draft(id, ECodec.encode(E(id)).get)
+
+  private def draft(id: Long, event: Array[Byte]): JournalEntry =
+    JournalEntry.Stored(JournalEntry.UnknownSeq, id, ref, ref, 0L, event, processVersion = 1L, position = None)
+
+  private def storedIn(entries: Vector[JournalEntry]): Vector[JournalEntry.Stored] =
+    entries.collect { case stored: JournalEntry.Stored => stored }
 
   private def storeAt(dir: Path): JournalStoreLocal[ParIO] =
     new JournalStoreLocal[ParIO](JournalStoreLocal.Config(dir))
@@ -199,7 +197,7 @@ class DeliveryJournalIntgSpec extends AnyFunSuite:
 
     override def maxEnvelopeId: ParIO[Option[Long]] =
       ParIO.delay(
-        durableBatches.asScala.iterator.flatMap(_.iterator).flatMap(entry => Iterator(entry.id, entry.cause)).maxOption
+        storedIn(durableBatches.asScala.toVector.flatten).flatMap(entry => Vector(entry.id, entry.cause)).maxOption
       )
 
     override def truncate(upToSeq: Long): ParIO[Unit] =
@@ -260,11 +258,11 @@ class DeliveryJournalIntgSpec extends AnyFunSuite:
     val store  = new ControlledStore(gateFirst = false)
     val active = fresh(store)
     try
-      active.journal.admit(JournalDraft(1L, ref, ref, 0L, codec.encode(E(7)).get, processVersion = 1L)).run()
-      active.journal.admit(JournalDraft(2L, ref, ref, 0L, codec.encode(Other()).get, processVersion = 1L)).run()
+      active.journal.admit(draft(1L, codec.encode(E(7)).get)).run()
+      active.journal.admit(draft(2L, codec.encode(Other()).get)).run()
       active.journal.flush().run()
-      val entries = store.appendAttempts.flatten
-      entries.map(_.kind) shouldBe Vector.fill(2)(JournalEntry.Kind.Event)
+      val entries = storedIn(store.appendAttempts.flatten)
+      entries.size shouldBe 2
       entries.map(e => codec.decode(e.event).get) shouldBe Vector(E(7), Other())
       close(active)
     finally stop(active)
@@ -273,16 +271,27 @@ class DeliveryJournalIntgSpec extends AnyFunSuite:
   test("runtime encoding is lazy and encoding failures do not consume a journal sequence") {
     val store   = new ControlledStore(gateFirst = false)
     val active  = fresh(store)
-    val context = new io.parapet.runtime.Context[ParIO](
-      io.parapet.ParConfig.default,
-      io.parapet.runtime.EventTransformers.empty,
-      None,
-      Some(active.journal),
-      None
-    )
+    val config  = ParConfig.default.copy(journal = JournalConfig(enabled = true))
+    val context = new Context[ParIO](config, EventTransformers.empty, None, Some(active.journal), None)
+    val idle    = new Scheduler[ParIO]:
+      def start: ParIO[Unit] = ParIO.unit
+      def maybeSignal(processState: Context.ProcessState[ParIO], task: Scheduler.Deliver[ParIO]): ParIO[Unit] =
+        ParIO.unit
+
+    class Receiver(name: String, codec: Codec[E])
+        extends Process[ParIO, E](using CodecAvailability.Available(codec))
+        with Replayable:
+      override val ref: ProcessRef[Event] = ProcessRef[Event](name)
+      def handle: Receive                 = { case E(_) => dsl.unit }
+
     val calls = new AtomicInteger(0)
     val boom  = new IllegalArgumentException("cannot encode")
     try
+      context.bind(DslInterpreter(context)).run()
+      context.bind(new Orchestrator(context)).run()
+      context.bind(idle).run()
+      context.register(ProcessRef.SystemRef, new DeadLetterProcess.DeadLetterLoggingProcess[ParIO]).run()
+
       for throwsDirectly <- Vector(false, true) do
         val failing = new Codec[E] {
           def encode(value: E): Try[Array[Byte]] = {
@@ -291,24 +300,30 @@ class DeliveryJournalIntgSpec extends AnyFunSuite:
           }
           def decode(buffer: ByteBuffer): Try[E] = ECodec.decode(buffer)
         }
-        val before    = calls.get()
-        val admission = context.encodeEvent(E(1L), failing).flatMap { encoded =>
-          context.admit(JournalDraft(1L, ref, ref, 0L, encoded, processVersion = 1L))
-        }
+        val receiver = new Receiver(s"failing-$throwsDirectly", failing)
+        context.register(ProcessRef.SystemRef, receiver).run()
+        val before = calls.get()
+        val send   = context.send(Envelope(ref, E(1L), receiver.ref), None)
         calls.get() shouldBe before
-        assertSameFailure(boom)(admission.run())
+        send.run() shouldBe Orchestrator.UnencodableEvent
         calls.get() shouldBe before + 1
+
+        // The sender does not exist, so the dead letter process gets the event, with the error of the codec.
+        val Some(Scheduler.Deliver(envelope, _, _)) =
+          context.getProcessState(ProcessRef.DeadLetterRef).get.tryTakeTask.run(): @unchecked
+        val Event.DeadLetter(_, event, _, error) = envelope.event: @unchecked
+        event shouldBe E(1L)
+        error.getCause shouldBe boom
         store.appendAttempts shouldBe empty
 
-      val seq = context
-        .encodeEvent(E(2L), ECodec)
-        .flatMap { encoded =>
-          context.admit(JournalDraft(2L, ref, ref, 0L, encoded, processVersion = 1L))
-        }
-        .run()
-      seq shouldBe 1L
+      val receiver = new Receiver("encoding", ECodec)
+      context.register(ProcessRef.SystemRef, receiver).run()
+      val envelope = Envelope(ref, E(2L), receiver.ref)
+      context.send(envelope, None).run() shouldBe Orchestrator.Ok
       close(active)
-      store.appendAttempts.flatten.map(_.id) shouldBe Vector(2L)
+      val Vector(stored) = storedIn(store.appendAttempts.flatten): @unchecked
+      stored.seq shouldBe 1L
+      stored.id shouldBe envelope.id
     finally stop(active)
   }
 
@@ -415,7 +430,7 @@ class DeliveryJournalIntgSpec extends AnyFunSuite:
       actual.map(_.size) shouldBe Vector.fill(total / batchSize)(batchSize)
       returned.size shouldBe total
       returned.map(_._1).distinct.size shouldBe total
-      actual.flatten.map(entry => entry.id -> entry.seq).toMap shouldBe returned.toMap
+      storedIn(actual.flatten).map(entry => entry.id -> entry.seq).toMap shouldBe returned.toMap
     finally
       stopThreads(workers.map(_.thread))
       stop(active)

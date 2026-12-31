@@ -1,5 +1,7 @@
 package io.parapet
 
+import io.parapet.runtime.Envelope
+
 /** Marker trait for any value that can flow between [[Process]] instances.
   *
   * Every message exchanged through the parapet runtime - system signals, user commands, dead-letter notifications,
@@ -30,11 +32,6 @@ object Event:
     */
   case object Restored extends SystemEvent
 
-  /** Marks the point at which `child` was registered by the receiving parent. Used by recovery to synchronize replay of
-    * a dynamic process tree.
-    */
-  private[parapet] case class Registered(child: ProcessRef.Unknown) extends SystemEvent
-
   /** Sent during graceful shutdown. The process should wrap up in-flight work and release resources; child processes
     * are stopped first by the runtime.
     */
@@ -45,18 +42,18 @@ object Event:
     */
   case object Kill extends SystemEvent
 
-  /** An unexpected error raised while handling an event, reported to its sender.
+  /** Tells a [[Channel]] that the event it sent could not be handled. No other process gets it.
     *
     * @param sender
     *   the process that sent [[event]].
     * @param event
-    *   the event being handled.
+    *   the event that could not be handled.
     * @param receiver
-    *   the process that raised.
+    *   the process it was addressed to.
     * @param error
-    *   the error raised.
+    *   why it could not be handled.
     */
-  final case class Failure(
+  final private[parapet] case class Failure(
       sender: ProcessRef.Unknown,
       event: Event,
       receiver: ProcessRef.Unknown,
@@ -82,5 +79,5 @@ object Event:
   ) extends SystemEvent
 
   object DeadLetter:
-    private[parapet] def apply(f: Failure): DeadLetter =
-      new DeadLetter(f.sender, f.event, f.receiver, f.error)
+    private[parapet] def of(envelope: Envelope, error: Throwable): DeadLetter =
+      DeadLetter(envelope.sender, envelope.event, envelope.receiver, error)
