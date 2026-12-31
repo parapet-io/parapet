@@ -15,8 +15,17 @@ class DeliveryJournalSpec extends AnyFunSuite:
 
   private val ref = ProcessRef[Event]("a")
 
-  private def draft(id: Long): JournalDraft =
-    JournalDraft(id, ref, ref, 0L, Array[Byte](id.toByte), processVersion = 1L)
+  private def draft(id: Long): JournalEntry =
+    JournalEntry.Stored(
+      JournalEntry.UnknownSeq,
+      id,
+      ref,
+      ref,
+      0L,
+      Array[Byte](id.toByte),
+      processVersion = 1L,
+      position = None
+    )
 
   private def names(dir: Path): Vector[String] =
     val listing = Files.list(dir)
@@ -62,6 +71,25 @@ class DeliveryJournalSpec extends AnyFunSuite:
     reopened.open().unsafeRun()
     reopened.read(0L).unsafeRun().map(_.seq) shouldBe Vector(1L, 2L)
     reopened.maxSeq.unsafeRun() shouldBe Some(2L)
+    reopened.close().unsafeRun()
+  }
+
+  test("every kind of entry gets the seq the recorder assigned, whatever seq it was created with") {
+    val dir = Files.createTempDirectory("delivery-journal-spec")
+    recording(new JournalStoreLocal[TestIO](JournalStoreLocal.Config(dir))) { journal =>
+      journal.admit(draft(1L)).unsafeRun() shouldBe 1L
+      journal.admit(JournalEntry.ChildRegistered(JournalEntry.UnknownSeq, ref, ref, 1L)).unsafeRun() shouldBe 2L
+      journal.admit(JournalEntry.Processed(JournalEntry.UnknownSeq, ref, 1L)).unsafeRun() shouldBe 3L
+    }
+
+    val reopened = new JournalStoreLocal[TestIO](JournalStoreLocal.Config(dir))
+    reopened.open().unsafeRun()
+    val Vector(stored, registered, processed) = reopened.read(0L).unsafeRun(): @unchecked
+    stored.seq shouldBe 1L
+    registered shouldBe JournalEntry.ChildRegistered(2L, ref, ref, 1L)
+    processed shouldBe JournalEntry.Processed(3L, ref, 1L)
+    // Only the stored event has an envelope.
+    reopened.maxEnvelopeId.unsafeRun() shouldBe Some(1L)
     reopened.close().unsafeRun()
   }
 

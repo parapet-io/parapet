@@ -34,8 +34,8 @@ final class DeliveryJournal[F[_]] private (
 
   /** Establishes the delivery's global position and admits it under the configured write mode.
     *
-    * The journal keeps a reference to `draft.event` until the delivery is written, so the array must not change after
-    * this call.
+    * `entry` is stored with the `seq` assigned here, whatever `seq` it holds. The journal keeps a reference to its
+    * event until it is written, so the array must not change after this call.
     */
   private[parapet] def admit(entry: JournalEntry): F[Long] = recorder.admit(entry)
 
@@ -76,12 +76,10 @@ object DeliveryJournal:
       effect
         .delay {
           entries.map { entry =>
-            entry.data match {
-              case JournalEntry.Stored(seq, id, sender, receiver, cause, event, processVersion, position) =>
-                JournalEntry.Stored(entry.id, id, sender, receiver, cause, event, processVersion, position)
-              case JournalEntry.Processed(seq, receiver, eventSeq) =>
-                JournalEntry.Processed(entry.id, receiver, eventSeq)
-            }
+            entry.data match
+              case stored: JournalEntry.Stored              => stored.copy(seq = entry.id)
+              case registered: JournalEntry.ChildRegistered => registered.copy(seq = entry.id)
+              case processed: JournalEntry.Processed        => processed.copy(seq = entry.id)
           }
         }
         .flatMap(store.append)

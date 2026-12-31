@@ -118,12 +118,8 @@ object Dsl:
   final case class HandleError[F[_], G[_], A, B >: A](body: () => Free[G, A], handle: Throwable => Free[G, B])
       extends FlowOp[F, B]
 
-  /** Stops the process identified by `ref`, cascading to its descendants. */
-  final case class Halt[F[_]](ref: ProcessRef.Unknown) extends FlowOp[F, Unit]
-
-  /** Runs `fa` and guarantees `finalizer` runs afterwards regardless of success or failure. */
-  final case class Guarantee[F[_], G[_], A](fa: () => Free[G, A], finalizer: () => Free[G, Unit])
-      extends FlowOp[F, Unit]
+  /** Runs `fa` and guarantees `finalizer` runs afterwards, whether `fa` succeeds, fails or is cancelled. */
+  final case class Guarantee[F[_], G[_], A](fa: () => Free[G, A], finalizer: () => Free[G, Unit]) extends FlowOp[F, A]
 
   /** Acquires the per-process lock for `ref` (cooperative mutual exclusion). */
   final case class Lock[F[_]](ref: ProcessRef.Unknown) extends FlowOp[F, Unit]
@@ -584,12 +580,8 @@ object Dsl:
       *
       * Console output: `fallback` (followed by the rethrown error).
       */
-    def guarantee[A](fa: => Free[C, A], finalizer: => Free[C, Unit]): Free[C, Unit] =
-      Free.inject[[x] =>> FlowOp[F, x], C, Unit](Guarantee[F, C, A](() => fa, () => finalizer))
-
-    /** Stops the process identified by `ref` and any descendants. */
-    def halt(ref: ProcessRef.Unknown): Free[C, Unit] =
-      Free.inject[[x] =>> FlowOp[F, x], C, Unit](Halt[F](ref))
+    def guarantee[A](fa: => Free[C, A], finalizer: => Free[C, Unit]): Free[C, A] =
+      Free.inject[[x] =>> FlowOp[F, x], C, A](Guarantee[F, C, A](() => fa, () => finalizer))
 
     object unsafe {
 

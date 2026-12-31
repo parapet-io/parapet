@@ -3,26 +3,26 @@ package io.parapet.tests.intg.scheduler
 import io.parapet.runtime.Scheduler.{Deliver, Task}
 import io.parapet.effect.{Effect, Monad, Parallel}
 import io.parapet.effect.Monad.*
-import io.parapet.runtime.Scheduler
+import io.parapet.runtime.Context
 
 import scala.annotation.tailrec
 
-/** Feeds tasks into a scheduler.
+/** Sends tasks to their processes.
   */
 object TaskSubmitter {
 
-  /** Feeds `tasks` into `scheduler`. When `numberOfSubmitters <= 1` all tasks are submitted sequentially on a single
-    * fiber; otherwise tasks are partitioned by `submitterId` and each partition is submitted sequentially on its own
-    * fiber, with fibers running in parallel via [[Parallel.par]].
+  /** Sends the envelopes of `tasks` through `context`. When `numberOfSubmitters <= 1` all tasks are submitted
+    * sequentially on a single fiber; otherwise tasks are partitioned by `submitterId` and each partition is submitted
+    * sequentially on its own fiber, with fibers running in parallel via [[Parallel.par]].
     */
   def submitAll[F[_]](
-      scheduler: Scheduler[F],
+      context: Context[F],
       tasks: Seq[Task[F]],
       numberOfSubmitters: Int = 1
   )(using effect: Effect[F], parallel: Parallel[F]): F[Unit] = {
     def sequential(chunk: Seq[Task[F]]): F[Unit] =
       chunk
-        .map(task => scheduler.submit(task).void)
+        .map { case deliver: Deliver[F] => context.send(deliver.envelope, None).void }
         .foldLeft(effect.pure(()))(_ >> _)
 
     def submitterId(task: Task[F]): Int =

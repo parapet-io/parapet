@@ -5,7 +5,7 @@ import io.parapet.{Channel, Event, Process}
 import io.parapet.dsl.Dsl.DslF
 import io.parapet.Event
 import io.parapet.Event.Start
-import Channel.ChannelTimeoutException
+import io.parapet.exceptions.ChannelTimeoutException
 import io.parapet.ParConfig
 import io.parapet.runtime.Scheduler.SchedulerConfig
 import io.parapet.effect.{Outcome, ParIO}

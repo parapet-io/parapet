@@ -30,9 +30,6 @@ import io.parapet.runtime.Scheduler.SchedulerConfig
   *   number of concurrent fibers feeding the scheduler. Each fiber submits events tagged with its own `submitterId`.
   * @param blockingRatio
   *   fraction of processes whose handler is wrapped in `blocking { ... }`.
-  * @param devMode
-  *   enables verbose DEBUG-level scheduler logging. Routed to the file appender configured in `logback-test.xml` so the
-  *   console stays quiet. Default off to keep `sbt test` fast.
   * @param enabled
   *   when false, the runner skips this spec. Useful for quickly disabling a scenario during investigation without
   *   deleting its definition.
@@ -47,17 +44,11 @@ final case class StabilitySpec(
     workload: WorkloadProfile,
     numberOfSubmitters: Int = 1,
     blockingRatio: Double = 0.0,
-    devMode: Boolean = false,
     enabled: Boolean = true
 ) {
 
   /** Returns a copy of this spec with [[enabled]] set to `false`. */
   def disable: StabilitySpec = this.copy(enabled = false)
-
-  /** Enables all diagnostic.
-    */
-  def withDiagnostics: StabilitySpec =
-    copy(devMode = true)
 }
 
 object StabilitySpec {

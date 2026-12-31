@@ -1,55 +1,39 @@
 package io.parapet.runtime
 
 import com.typesafe.scalalogging.Logger
-import io.parapet.Event.*
-import io.parapet.ProcessRef.*
-import io.parapet.dsl.Dsl.{Dsl, FlowOps}
 import io.parapet.effect.Monad.*
-import io.parapet.effect.Queue.ChannelType
-import io.parapet.effect.{Effect, Outcome, Parallel, Queue}
-import io.parapet.exceptions.*
-import io.parapet.journal.{DeliveryJournal, JournalDraft, JournalEntry}
+import io.parapet.effect.{Effect, Queue}
 import io.parapet.journal.effect.EffectKey
 import io.parapet.runtime.Context.ProcessState
-import io.parapet.runtime.DslInterpreter.Interpreter
-import io.parapet.runtime.Recording.Off
 import io.parapet.runtime.Scheduler.*
-import io.parapet.runtime.Scheduler.SchedulerImpl.sendToDeadLetter
-import io.parapet.snapshot.Snapshotable
-import io.parapet.{Codec, Event, Process, ProcessRef}
+import io.parapet.utils.LoggerWrapper
+import io.parapet.{Event, ProcessRef}
 import org.slf4j.LoggerFactory
 
 import scala.concurrent.duration.{DurationInt, FiniteDuration}
-import scala.util.Try
 
-/** Routes [[Scheduler.Task]]s (envelope deliveries) to the right per-process mailbox and runs the resulting handler
-  * programs on a pool of worker fibers.
+/** Drains the mailboxes of processes on a pool of worker fibers. What happens to an event on its way into a mailbox,
+  * and when it is taken out, is the work of the [[Orchestrator]].
   *
-  * The scheduler enforces parapet's core concurrency invariants:
-  *   - Per-process serialization: only one worker holds a process's lock at a time.
-  *   - Bounded mailboxes: when full, [[submit]] returns [[Scheduler.ProcessQueueIsFull]] so callers can apply
-  *     backpressure.
-  *   - Cooperative shutdown: stopping a process cascades to descendants via the [[Context]] supervision graph.
+  * Only one worker holds a process's lock at a time, so a process handles one event at a time.
   *
   * Implementations are expected to be thread-safe.
   */
 trait Scheduler[F[_]]:
-  /** Starts the worker pool. Returns once the pool has begun consuming the signal queue; shutdown is handled by
-    * [[Effect.guarantee]] inside the implementation when cancelled.
+  /** Runs the worker pool. Returns only when the pool stops; the shutdown is in an [[Effect.guarantee]] inside the
+    * implementation.
     */
   def start: F[Unit]
 
-  /** Submits a task for routing to its addressed process. The returned [[Scheduler.SubmissionResult]] indicates whether
-    * delivery is guaranteed ([[Scheduler.Ok]]) or has been refused (queue full, unknown process, etc.).
+  /** Wakes a worker for `processState`, whose mailbox `task` was just put into. Does nothing while a worker drains that
+    * mailbox, because it will find the task.
     */
-  def submit(task: Task[F]): F[SubmissionResult]
-
   def maybeSignal(processState: ProcessState[F], task: Deliver[F]): F[Unit]
 
 /** Companion holding scheduler primitives, configuration, and the default implementation. */
 object Scheduler:
-  /** Internal heartbeat event used to wake worker fibers without delivering a payload. */
-  case object Inbox extends Event
+  /** Wakes a worker for a process, so that it looks at the process again. No handler ever gets it. */
+  case object Wake extends Event
 
   /** A single notification placed on the scheduler's signal queue, instructing workers to pull from the addressed
     * process's mailbox.
@@ -63,8 +47,15 @@ object Scheduler:
     */
   sealed trait Task[F[_]]
 
-  /** Deliver `envelope` to its addressed process. */
-  final case class Deliver[F[_]](envelope: Envelope, seq: Option[Long], position: Option[EffectKey]) extends Task[F]
+  /** Deliver `envelope` to its addressed process.
+    *
+    * @param seq
+    *   the number of the event in the delivery journal, or None when it is not stored.
+    * @param position
+    *   the place of the send in its handler. Not recorded yet.
+    */
+  final case class Deliver[F[_]](envelope: Envelope, seq: Option[Long] = None, position: Option[EffectKey] = None)
+      extends Task[F]
 
   /** A mailbox holding [[Task]]s for a single process. */
   type TaskQueue[F[_]] = Queue[F, Task[F]]
@@ -72,10 +63,9 @@ object Scheduler:
   /** Builds the default [[SchedulerImpl]] with an unbounded MPMC signal queue. */
   def apply[F[_]](
       config: SchedulerConfig,
-      context: Context[F],
-      interpreter: Interpreter[F]
-  )(using effect: Effect[F], parallel: Parallel[F], schedulerRuntime: SchedulerRuntime[F]): F[Scheduler[F]] =
-    SchedulerImpl.apply(config, context, interpreter)
+      context: Context[F]
+  )(using effect: Effect[F], schedulerRuntime: SchedulerRuntime[F]): F[Scheduler[F]] =
+    SchedulerImpl.apply(config, context)
 
   /** @param numberOfWorkers
     *   number of worker fibers to spin up; must be positive.
@@ -113,53 +103,17 @@ object Scheduler:
       val cores = Runtime.getRuntime.availableProcessors()
       SchedulerConfig(numberOfWorkers = cores, numberOfSignalQueues = cores)
 
-  /** Thin wrapper around an SLF4J [[Logger]] that elides invocations when not in [[ParConfig.devMode]] - keeps hot
-    * paths from constructing message strings unnecessarily.
-    */
-  final case class LoggerWrapper[F[_]](logger: Logger, devMode: Boolean)(using effect: Effect[F]):
-    def debug(message: => String): F[Unit] =
-      if devMode then effect.delay(logger.debug(message)) else effect.pure(())
-
-    def error(message: => String): F[Unit] =
-      if devMode then effect.delay(logger.error(message)) else effect.pure(())
-
-    def error(message: => String, cause: Throwable): F[Unit] =
-      if devMode then effect.delay(logger.error(message, cause)) else effect.pure(())
-
-    def info(message: => String): F[Unit] =
-      if devMode then effect.delay(logger.info(message)) else effect.pure(())
-
-    def warn(message: => String): F[Unit] =
-      if devMode then effect.delay(logger.warn(message)) else effect.pure(())
-
   /** Internal "wake up and check the mailbox" event the scheduler enqueues after a release if there are still pending
     * tasks.
     */
   private[runtime] case object NotifyEvent extends Event
 
-  /** Outcome of [[Scheduler.submit]]. */
-  sealed trait SubmissionResult
-
-  /** Accepted; delivery will happen. */
-  case object Ok extends SubmissionResult
-
-  /** Rejected: the receiver's [[ProcessRef]] is not registered. */
-  case object UnknownProcess extends SubmissionResult
-
-  case object UnmatchedEvent extends SubmissionResult
-
-  /** Rejected: the receiver has been terminated. */
-  case object TerminatedProcess extends SubmissionResult
-
-  /** Rejected: the receiver's mailbox is full. The sender should back off and retry. */
-  case object ProcessQueueIsFull extends SubmissionResult
-
   /** Default [[Scheduler]] implementation backed by a pool of [[SchedulerImpl.Worker]] fibers reading from one or more
     * signal queues.
     *
-    * Tasks land in per-process mailboxes via [[submit]]. The mailbox is the authoritative source of events; the signal
-    * queue is purely a wake-up mechanism. A worker that wins the race for a process's lock drains that mailbox
-    * sequentially, guaranteeing per-process serialization while still parallelizing across processes.
+    * Tasks land in per-process mailboxes via [[Orchestrator.deliver]]. The mailbox is the authoritative source of
+    * events; the signal queue is purely a wake-up mechanism. A worker that wins the race for a process's lock drains
+    * that mailbox sequentially, guaranteeing per-process serialization while still parallelizing across processes.
     *
     * ### Signal-queue topology
     *
@@ -167,7 +121,7 @@ object Scheduler:
     * enqueues onto it.
     *
     * When `numberOfSignalQueues > 1` the queue is sharded:
-    *   - Producers select a queue round-robin via [[submitCounter]] (one atomic increment per submit).
+    *   - Producers select a queue round-robin via [[submitCounter]] (one atomic increment per signal).
     *   - Each worker is assigned a **home queue** via `workerIndex % signalQueueCount`. It prefers its own queue and
     *     falls back to a single-pass **work-stealing scan** across siblings before blocking on home.
     *   - Correctness is preserved regardless of topology because the per-process lock still serializes execution. A
@@ -176,12 +130,11 @@ object Scheduler:
   final class SchedulerImpl[F[_]](
       config: SchedulerConfig,
       context: Context[F],
-      signalQueues: Vector[Queue[F, Signal]],
-      interpreter: Interpreter[F]
-  )(using effect: Effect[F], parallel: Parallel[F], schedulerRuntime: SchedulerRuntime[F])
+      signalQueues: Vector[Queue[F, Signal]]
+  )(using effect: Effect[F], schedulerRuntime: SchedulerRuntime[F])
       extends Scheduler[F]:
 
-    private val logger = LoggerWrapper(Logger(LoggerFactory.getLogger(getClass.getCanonicalName)), context.devMode)
+    private val logger = LoggerWrapper(Logger(LoggerFactory.getLogger(getClass.getCanonicalName)))
 
     private val numberOfQueues: Int = signalQueues.length
 
@@ -220,115 +173,23 @@ object Scheduler:
         effect.delay(createWorkers).flatMap(workers => schedulerRuntime.runSchedulerWorkers(workers.map(_.run)))
 
       effect.guarantee(runWorkers) {
-        SchedulerImpl.stopProcess(
-          sender = ProcessRef.SystemRef,
-          context = context,
-          receiver = ProcessRef.SystemRef,
-          interpreter = interpreter,
-          scope = Scope.empty,
-          logger = logger,
-          onError = (processRef, error) => logger.error(s"An error occurred while stopping process $processRef", error)
-        ) >> context.stopSnapshotting >>
+        context.orchestrator.stopAll >>
+          context.stopSnapshotting >>
           logger.info("scheduler has been shut down")
       }
 
-
-    /*
-
-
-    - journal off:
-      old logic
-    - journal on:
-
-      process is replayble:
-        lock
-        write to journal
-        put
-
-      process not replayble:
-        tryPut:
-        - false
-        write to journal
-
-    */
-
-//    private def tryEnqueue(processState: ProcessState[F], task: Deliver[F]): F[SubmissionResult] =
-//      processState.tryPut(task).flatMap {
-//        case true =>
-//          logger.debug(
-//            s"Scheduler::submit(ps=${processState.process}, task=$task) - task added to the process queue"
-//          ) >> maybeSignal(processState, task).as(Ok)
-//        case false =>
-//          logger.warn(s"process ${processState.process} event queue is full").as(ProcessQueueIsFull)
-//      }
-
-
-    def maybeSignal(processState: ProcessState[F], task: Deliver[F]): F[Unit] = {
-      processState.acquired
-        .flatMap {
-          case true =>
-            logger.debug(
-              s"Scheduler::submit(ps=${processState.process}, task=$task) - lock is already acquired. do not notify"
-            )
-          case false =>
-            effect.suspend(selectSubmitQueue().enqueue(Signal(task.envelope))) >>
-              logger.debug(
-                s"Scheduler::submit(ps=${processState.process}, task=$task) - added to notification queue. id:${task.envelope.id}"
-              )
-        }
-    }
-
-    def sendUnknownProcessError(task: Deliver[F]): F[Unit] =
-      val envelope = task.envelope
-      SchedulerImpl.sendErrorToSender(
-        envelope,
-        context,
-        interpreter,
-        envelope.causalScope,
-        UnknownProcessException(s"there is no such process with id=${envelope.receiver} registered in the system")
-      )
-
-    def submit(task: Task[F]): F[SubmissionResult] =
-      task match
-        case scheduleTask @ Deliver(envelope, seq, _) =>
-          val sender        = envelope.sender
-          val event         = envelope.event
-          val receiver      = envelope.receiver
-          val deliveryScope = envelope.causalScope
-          effect.suspend(
-            context.getProcessState(receiver) match
-              case None =>
-                sendUnknownProcessError(scheduleTask).as(UnknownProcess)
-              case Some(processState) =>
-                event match
-                  // todo Kill can go to Orchestrator
-                  case Kill =>
-                    logger.debug(s"Scheduler::submit(ps=$processState, task=$task) - interrupted") >>
-                      SchedulerImpl
-                        .stopProcess(
-                          sender = sender,
-                          context = context,
-                          receiver = receiver,
-                          interpreter = interpreter,
-                          scope = deliveryScope,
-                          logger = logger,
-                          onError = (_, error) =>
-                            SchedulerImpl.handleError(
-                              processState.process,
-                              envelope,
-                              context,
-                              interpreter,
-                              deliveryScope,
-                              error,
-                              logger
-                            )
-                        )
-                        .as(Ok)
-                  case _ =>
-                    maybeSignal(processState, scheduleTask).as(Ok)
+    override def maybeSignal(processState: ProcessState[F], task: Deliver[F]): F[Unit] =
+      processState.acquired.flatMap {
+        case true =>
+          logger.debug(
+            s"Scheduler::maybeSignal(ps=${processState.process}, task=$task) - lock is already acquired. do not notify"
           )
-        case unsupported =>
-          effect.raiseError(new RuntimeException(s"unsupported task: $unsupported"))
+        case false =>
+          effect.suspend(selectSubmitQueue().enqueue(Signal(task.envelope))) >>
+            logger.debug(
+              s"Scheduler::maybeSignal(ps=${processState.process}, task=$task) - added to notification queue. id:${task.envelope.id}"
+            )
+      }
 
     private def createWorkers: List[SchedulerImpl.Worker[F]] =
       (0 until config.numberOfWorkers)
@@ -338,8 +199,7 @@ object Scheduler:
             homeQueueIdx = index % numberOfQueues,
             mailboxSlice = config.mailboxSlice,
             context = context,
-            signalQueues = signalQueues,
-            interpreter = interpreter
+            signalQueues = signalQueues
           )
         )
         .toList
@@ -353,17 +213,16 @@ object Scheduler:
 
     def apply[F[_]](
         config: SchedulerConfig,
-        context: Context[F],
-        interpreter: Interpreter[F]
-    )(using effect: Effect[F], parallel: Parallel[F], schedulerRuntime: SchedulerRuntime[F]): F[Scheduler[F]] =
+        context: Context[F]
+    )(using effect: Effect[F], schedulerRuntime: SchedulerRuntime[F]): F[Scheduler[F]] =
       // Cap the queue count at the worker count so every queue has a home worker by index. Configurations with
       // `numberOfSignalQueues > numberOfWorkers` are silently truncated; producers will still round-robin across
       // the surviving queues.
       val signalQueueCount = math.min(config.numberOfSignalQueues, config.numberOfWorkers)
 
       io.parapet.effect.Monad
-        .sequence(List.fill(signalQueueCount)(Queue.unbounded[F, Signal](ChannelType.MPMC)))
-        .map(queues => new SchedulerImpl[F](config, context, queues.toVector, interpreter))
+        .sequence(List.fill(signalQueueCount)(Queue.unbounded[F, Signal]))
+        .map(queues => new SchedulerImpl[F](config, context, queues.toVector))
 
     /** A worker fiber that pulls signals from its home queue (or steals from siblings), races for per-process locks,
       * and drains the acquired process mailbox.
@@ -382,10 +241,9 @@ object Scheduler:
         homeQueueIdx: Int,
         mailboxSlice: Int,
         context: Context[F],
-        signalQueues: Vector[Queue[F, Signal]],
-        interpreter: Interpreter[F]
-    )(using effect: Effect[F], parallel: Parallel[F]):
-      private val logger = LoggerWrapper(Logger(LoggerFactory.getLogger(s"parapet-scheduler-$name")), context.devMode)
+        signalQueues: Vector[Queue[F, Signal]]
+    )(using effect: Effect[F]):
+      private val logger      = LoggerWrapper(Logger(LoggerFactory.getLogger(s"parapet-scheduler.$name")))
       private val numOfQueues = signalQueues.length
       private val homeQueue   = signalQueues(homeQueueIdx)
 
@@ -441,8 +299,8 @@ object Scheduler:
                     // Benign teardown race: a process can be removed (e.g. after Stop) while leftover signals for it
                     // are still in the signal queue. The mailbox is the source of truth, signals are only wake-up
                     // tokens, so a stale signal here means "wake-up for an already-drained-and-removed process" - no
-                    // event is lost. Logged at warn (not error) to avoid noise during normal lifecycle.
-                    logger.warn(s"worker[$name] no such process. signal: $signal") >> step)
+                    // event is lost. Logged at debug, because it happens after most asks: their channel is removed.
+                    logger.debug(s"worker[$name] no such process. signal: $signal") >> step)
             }
 
         step
@@ -451,13 +309,13 @@ object Scheduler:
         * The slice provides cooperative fairness: a process with a long backlog cannot monopolize its worker while
         * sibling processes wait for service.
         *
-        * `Inbox` heartbeats are scheduler-internal wake-ups, not user events, so they do not consume slice budget. A
+        * `Wake` is internal to the runtime and not a user event, so it does not consume slice budget. A
         * `blocking { ... }` handoff exits the slice early via [[waitForCompletion]] regardless of how many events have
         * been processed; the completion fiber re-arms the notify pathway.
         *
         * Two distinct release/notify protocols are used:
         *
-        *   - **Empty mailbox** ([[releaseWithOptNotify]]). The submit-side optimization in [[submit]] skips notify
+        *   - **Empty mailbox** ([[releaseWithOptNotify]]). The submit-side optimization in [[maybeSignal]] skips notify
         *     whenever it observes the lock held, on the assumption that the running drainer will drain to empty before
         *     releasing. The lock's sentinel mediates that handshake. Therefore, when the mailbox is genuinely empty,
         *     the standard release-then-maybe-notify path is correct: it notifies iff a submitter raced with us
@@ -481,164 +339,23 @@ object Scheduler:
           else
             processState.tryTakeTask.flatMap {
               case Some(task: Deliver[F]) =>
-                if task.envelope.event.isInstanceOf[Scheduler.Inbox.type] then step(remaining)
+                if task.envelope.event.isInstanceOf[Scheduler.Wake.type] then step(remaining)
                 else
-                  onConsume(processState, task.envelope).flatMap(deliver(processState, task, _)) >>
+                  context.orchestrator.handle(processState, task) >>
                     processState.hasFibers.flatMap {
-                      case true  => waitForCompletion(processState)
-                      case false => maybeSnapshot(processState, drained = false) >> step(remaining - 1)
+                      case true  => waitForCompletion(processState, task)
+                      case false =>
+                        context.orchestrator.processed(processState, task) >> step(remaining - 1)
                     }
               case Some(task) =>
                 effect.raiseError(new UnsupportedOperationException(s"unsupported task type: $task"))
               case None =>
-                maybeSnapshot(processState, drained = true) >> releaseWithOptNotify(processState)
+                context.orchestrator.maybeSnapshot(processState) >> releaseWithOptNotify(processState)
             }
 
         logger.debug(s"worker[$name]::run(${processState.process}) slice=$mailboxSlice") >> step(mailboxSlice)
 
-      /** Runs at the consume point, before the handler. A journaled delivery is admitted write-ahead, and the recorder
-        * assigns its `seq`: the handler's operations are recorded under it, and it moves the process's snapshot
-        * boundary. Any other delivery has no `seq` and runs with recording off; it only counts toward the snapshot
-        * cadence. Returns how the handler treats recorded operations.
-        */
-      private def onConsume(processState: ProcessState[F], envelope: Envelope): F[Recording] =
-        val event            = envelope.event
-        val snapEnabled      = snapshotting(processState)
-        val journalCandidate =
-          context.journalEnabled && processState.replayable && journaled(event) &&
-            processState.process.canHandle(event)
-
-        if journalCandidate then
-          processState.process.eventCodec.fold(
-            effect.raiseError(
-              new IllegalStateException(
-                s"replayable process ${processState.process.ref} does not provide an event codec"
-              )
-            )
-          )(codec =>
-            journalAdmit(envelope, codec, processState.process.version).flatMap { seq =>
-              effect.delay(if (snapEnabled) processState.checkpoints.onDelivered(seq)) >>
-                effect.pure(Recording.Branch(EffectKey(seq, Nil)))
-            }
-          )
-        else if (snapEnabled) effect.delay(processState.checkpoints.onDelivered()) >> effect.pure(Off)
-        else effect.pure(Off)
-
-      
-      /** Snapshots the process when a trigger is due: the every-N ceiling mid-burst (`drained = false`), or any dirty
-        * state at the mailbox-drain boundary (`drained = true`). Runs while the worker holds the process lock, at a
-        * mid-event-free point, so [[Snapshotable.serialize]] reads stable state.
-        */
-      private def maybeSnapshot(processState: ProcessState[F], drained: Boolean): F[Unit] =
-        if !snapshotting(processState) then effect.pure(())
-        else
-          val tracker = processState.checkpoints
-          val due     =
-            if drained then tracker.dirty
-            else tracker.due(context.maxEventsPerSnapshot, context.maxSnapshotIntervalMillis)
-          if !due then effect.pure(())
-          else
-            context
-              .snapshotAsync(
-                processState.process.ref,
-                processState.process.version,
-                processState.process.asInstanceOf[Snapshotable],
-                tracker.lastDeliveredSeq
-              )
-              .flatMap {
-                case true  => effect.delay(tracker.onSnapshot())
-                case false => effect.pure(()) // dropped: stay due and retry on a later delivery
-              }
-
-      private def snapshotting(processState: ProcessState[F]): Boolean =
-        context.snapshotEnabled && processState.snapshotable
-
-      private def deliver(processState: ProcessState[F], task: Deliver[F], recording: Recording): F[Unit] =
-        val envelope      = task.envelope
-        val process       = processState.process
-        val event         = envelope.event
-        val sender        = envelope.sender
-        val deliveryScope = envelope.causalScope
-
-        event match
-          case Stop =>
-            processState.stopped.flatMap {
-              case true =>
-                sendToDeadLetter(
-                  DeadLetter.of(envelope, ProcessStoppedException(process.ref)),
-                  context,
-                  interpreter,
-                  deliveryScope
-                )
-              case false =>
-                stopProcess(
-                  sender,
-                  context,
-                  process.ref,
-                  interpreter,
-                  deliveryScope,
-                  logger,
-                  (_, error) => handleError(process, envelope, context, interpreter, deliveryScope, error, logger)
-                ) >> context.remove(process.ref).void
-            }
-          case _ =>
-            processState.terminated.flatMap { terminated =>
-              processState.stopped.flatMap { stopped =>
-                if terminated || stopped then
-                  sendToDeadLetter(
-                    DeadLetter.of(envelope, new IllegalStateException(s"process=$process is terminated")),
-                    context,
-                    interpreter,
-                    deliveryScope
-                  )
-                else
-                  effect.delay(Try(process.canHandle(event))).flatMap {
-                    case scala.util.Success(true) =>
-                      for
-                        flow    <- effect.delay(process(event))
-                        effect0 <- effect.pure(
-                          flow.foldMap(interpreter.interpret(sender, processState, deliveryScope, recording))
-                        )
-                        _ <- runEffect(
-                          effect0,
-                          envelope,
-                          processState,
-                          error => handleError(process, envelope, context, interpreter, deliveryScope, error, logger)
-                        )
-                      yield ()
-
-                    case scala.util.Success(false) =>
-                      val errorMessage           = s"process $process handler is not defined for event: $event"
-                      val whenUndefined: F[Unit] = event match
-                        case failure: Failure =>
-                          sendToDeadLetter(DeadLetter(failure), context, interpreter, deliveryScope)
-                        case Initialize | Restored | Start =>
-                          effect.pure(())
-                        case _ =>
-                          sendErrorToSender(
-                            envelope,
-                            context,
-                            interpreter,
-                            deliveryScope,
-                            EventMatchException(errorMessage)
-                          )
-
-                      val logMessage = event match
-                        case Initialize | Restored | Start | Stop => effect.pure(())
-                        case _                                    => logger.warn(errorMessage)
-
-                      logMessage >> whenUndefined
-
-                    case scala.util.Failure(error) =>
-                      logger.error(
-                        s"process name=${process.name} ref=${process.ref} has failed to match event=$event",
-                        error
-                      )
-                  }
-              }
-            }
-
-      private def waitForCompletion(processState: ProcessState[F]): F[Unit] =
+      private def waitForCompletion(processState: ProcessState[F], task: Deliver[F]): F[Unit] =
         for
           fiberCount <- processState.fibers.size
           _          <- logger.debug(
@@ -646,7 +363,9 @@ object Scheduler:
           )
           // Nothing is reported from here: a fork's outcome goes to its `join`, and an offload logs its failure.
           _ <- effect.start(
-            effect.guarantee(processState.fibers.waitForCompletion) {
+            effect.guarantee(
+              processState.fibers.waitForCompletion >> context.orchestrator.processed(processState, task)
+            ) {
               logger.debug(
                 s"worker[$name]:: forks and offloads ended. process: ${processState.process.ref}"
               ) >> processState.fibers.clear >> releaseAndNotify(processState)
@@ -675,145 +394,5 @@ object Scheduler:
           s"process: ${processState.process.ref} has been released. put notification event into the signal queue"
         ) >> processState.release.flatMap(_ => enqueueNotify(processState.process.ref))
 
-      private def runEffect(
-          effect0: F[Unit],
-          envelope: Envelope,
-          processState: ProcessState[F],
-          errorHandler: Throwable => F[Unit]
-      ): F[Unit] =
-        logger.debug(s"worker[$name]::runEffect. envelope: $envelope") >> Effect.observeOutcome(effect0).flatMap {
-          case Outcome.Succeeded(())                                => effect.pure(())
-          case Outcome.Failed(violation: RecoveryContractViolation) => effect.raiseError(violation)
-          case Outcome.Failed(error)                                => errorHandler(error)
-          case Outcome.Canceled()                                   =>
-            logger.debug(s"worker[$name]::runEffect canceled. envelope: $envelope")
-        }
-
       private def createNotifySignal(ref: ProcessRef.Unknown): Signal =
         Signal(Envelope(ProcessRef.SchedulerRef, NotifyEvent, ref))
-
-    private def handleError[F[_]](
-        process: Process[F, ?],
-        envelope: Envelope,
-        context: Context[F],
-        interpreter: Interpreter[F],
-        scope: Scope,
-        cause: Throwable,
-        logger: LoggerWrapper[F]
-    )(using effect: Effect[F]): F[Unit] =
-      envelope.event match
-        case failure: Failure =>
-          logger.error(s"process $process has failed to handle Failure event. send to dead-letter", cause) >>
-            sendToDeadLetter(DeadLetter(failure), context, interpreter, scope)
-        case event =>
-          val errorMessage = s"process $process has failed to handle event: $event"
-          logger.error(errorMessage, cause) >>
-            sendErrorToSender(
-              envelope,
-              context,
-              interpreter,
-              scope,
-              EventHandlingException(errorMessage, cause)
-            )
-
-    private def failureOf(envelope: Envelope, error: Throwable): Failure =
-      Failure(envelope.sender, envelope.event, envelope.receiver, error)
-
-    /** Routes a failed delivery back to its sender, or to the dead-letter sink. */
-    private def sendErrorToSender[F[_]](
-        envelope: Envelope,
-        context: Context[F],
-        interpreter: Interpreter[F],
-        scope: Scope,
-        error: Throwable
-    )(using effect: Effect[F]): F[Unit] =
-      val failure = failureOf(envelope, error)
-      val sender  = context
-        .getProcessState(envelope.sender)
-        .filter(state => state.process.canHandle(failure))
-
-      sender match
-        case Some(state) => send(SystemRef, failure, state, interpreter, scope)
-        case None        => sendToDeadLetter(DeadLetter.of(envelope, error), context, interpreter, scope)
-
-    private def sendToDeadLetter[F[_]](
-        deadLetter: DeadLetter,
-        context: Context[F],
-        interpreter: Interpreter[F],
-        scope: Scope
-    )(using effect: Effect[F], flowOps: FlowOps[F, [x] =>> Dsl[F, x]]): F[Unit] =
-      send(SystemRef, deadLetter, context.getProcessState(DeadLetterRef).get, interpreter, scope)
-
-    private def send[F[_]](
-        sender: ProcessRef.Unknown,
-        event: Event,
-        receiver: ProcessState[F],
-        interpreter: Interpreter[F],
-        scope: Scope
-    )(using effect: Effect[F], flowOps: FlowOps[F, [x] =>> Dsl[F, x]]): F[Unit] =
-      flowOps
-        .send(sender, event, receiver.process.ref.asInstanceOf[ProcessRef[Event]])
-        // The program is one send, which records nothing.
-        .foldMap(interpreter.interpret(sender, receiver, scope, Recording.Off))
-
-    private def deliverStopEvent[F[_]](
-        sender: ProcessRef.Unknown,
-        processState: ProcessState[F],
-        interpreter: Interpreter[F],
-        scope: Scope,
-        recording: Recording
-    )(using effect: Effect[F]): F[Unit] =
-      if processState.process.canHandle(Stop) then
-        processState.process(Stop).foldMap(interpreter.interpret(sender, processState, scope, recording))
-      else effect.pure(())
-
-    private def stopProcess[F[_]](
-        sender: ProcessRef.Unknown,
-        context: Context[F],
-        receiver: ProcessRef.Unknown,
-        interpreter: Interpreter[F],
-        scope: Scope,
-        logger: LoggerWrapper[F],
-        onError: (ProcessRef.Unknown, Throwable) => F[Unit]
-    )(using effect: Effect[F], parallel: Parallel[F]): F[Boolean] =
-      effect.suspend {
-        val stopChildProcesses =
-          parallel.par(
-            context
-              .child(receiver)
-              .map(child => stopProcess(receiver, context, child, interpreter, scope, logger, onError).void)
-          )
-
-        context.getProcessState(receiver) match
-          case Some(processState) =>
-            processState.stop().flatMap {
-              case true =>
-                stopChildProcesses >>
-                  processState.fibers.close >>
-                  processState.background.close >>
-                  Effect
-                    .observeOutcome(
-                      deliverStopEvent(
-                        sender,
-                        processState,
-                        interpreter,
-                        scope,
-                        Recording.Off
-                      )
-                    )
-                    .flatMap {
-                      case Outcome.Succeeded(()) => effect.pure(())
-                      case Outcome.Failed(error) => onError(receiver, error)
-                      case Outcome.Canceled()    =>
-                        logger.debug(s"process: '$receiver' canceled its stop handler")
-                    } >>
-                  logger.debug(s"process: '$receiver' has been stopped") >>
-                  effect.pure(true)
-              case false =>
-                logger.warn(s"process: '$receiver' cannot be stopped because it is already stopped") >>
-                  effect.pure(false)
-            }
-          case None =>
-            logger.warn(s"process: '$receiver' cannot be stopped because it does not exist") >>
-              effect.pure(false)
-      }

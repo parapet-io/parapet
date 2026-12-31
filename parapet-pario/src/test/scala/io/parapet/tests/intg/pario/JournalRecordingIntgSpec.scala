@@ -45,10 +45,11 @@ class JournalRecordingIntgSpec extends AnyFunSuite with BasicParIOSpec:
 
     val entries = readJournal(dir)
 
-    entries.map(e => CounterCodec.decode(e.event).get) shouldBe
+    val stored = storedIn(entries)
+    stored.map(e => CounterCodec.decode(e.event).get) shouldBe
       Vector(Add(1), Add(2), Add(3), Probe)
-    entries.map(_.receiver).distinct shouldBe Vector(counterRef) // driver is not recoverable; Start is not journalled
-    entries.map(_.seq) shouldBe entries.map(_.seq).sorted        // ascending
+    stored.map(_.receiver).distinct shouldBe Vector(counterRef) // driver is not recoverable; Start is not journalled
+    entries.map(_.seq) shouldBe entries.map(_.seq).sorted       // ascending
   }
 
   test("write-ahead mode makes the delivery durable before invoking its handler") {
@@ -93,7 +94,7 @@ class JournalRecordingIntgSpec extends AnyFunSuite with BasicParIOSpec:
 
       counter.count shouldBe 1L
       // The runtime closed the store when it stopped.
-      readJournal(dir).map(_.seq) shouldBe Vector(1L)
+      storedIn(readJournal(dir)).map(_.seq) shouldBe Vector(1L)
     finally
       gatedStore.release()
       if thread.isAlive then thread.interrupt()
@@ -119,12 +120,14 @@ class JournalRecordingIntgSpec extends AnyFunSuite with BasicParIOSpec:
       val driver  = onStart(((1 to 3).map(i => Add(i) ~> counterRef) :+ (Probe ~> counterRef)).reduce(_ ++ _))
       unsafeRun(store.await(4, createApp(ct.pure(Seq(counter, driver)), config0 = config).run))
 
-    runOnce() // records seqs 1..4
-    runOnce() // must continue at 5..8, not reuse 1..4 and overwrite the segments
+    runOnce() // stores four events
+    runOnce() // must continue after the entries of the first run, not reuse their seqs and overwrite the segments
 
     val entries = readJournal(dir)
-    entries.map(_.seq) shouldBe (1L to 8L).toVector
-    entries.map(_.id).distinct.size shouldBe 8 // envelope ids continue across the restart, so none collide
+    entries.map(_.seq) shouldBe (1L to entries.size.toLong).toVector
+    val stored = storedIn(entries)
+    stored.size shouldBe 8
+    stored.map(_.id).distinct.size shouldBe 8 // envelope ids continue across the restart, so none collide
   }
 
 object JournalRecordingIntgSpec:
@@ -165,6 +168,10 @@ object JournalRecordingIntgSpec:
     store.open().unsafeRunSync()
     try store.read(0L).unsafeRunSync()
     finally store.close().unsafeRunSync()
+
+  /** The events in `entries`, without the other records. */
+  private def storedIn(entries: Vector[JournalEntry]): Vector[JournalEntry.Stored] =
+    entries.collect { case stored: JournalEntry.Stored => stored }
 
   sealed trait CounterCommand         extends Event
   final case class Add(n: Int)        extends CounterCommand

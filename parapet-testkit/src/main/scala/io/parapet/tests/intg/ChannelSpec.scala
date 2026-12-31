@@ -1,16 +1,16 @@
 package io.parapet.tests.intg
 
 import io.parapet.dsl.Dsl.DslF
-import io.parapet.Event.{Start, Stop}
+import io.parapet.Event.{Kill, Start, Stop}
 import io.parapet.{Channel, ParConfig, Process}
 import io.parapet.runtime.Scheduler.SchedulerConfig
-import Channel.{
+import io.parapet.exceptions.{
   ChannelInterruptedException,
   ChannelTimeoutException,
+  EventHandlingException,
   IllegalChannelStateException,
   UnexpectedChannelResponseException
 }
-import io.parapet.exceptions.EventHandlingException
 import io.parapet.tests.intg.ChannelSpec._
 import io.parapet.testutils.EventStore
 import io.parapet.{Event, ProcessRef}
@@ -95,7 +95,7 @@ abstract class ChannelSpec[F[_]] extends AnyFunSuite with IntegrationSpec[F] {
           register(ref, ch) ++ ch.send(Request(0), serverRef).flatMap {
             case Success(response) => eval(eventStore.add(ref, response))
             case SFailure(err)     => eval(throw err)
-          } ++ halt(ch.ref)
+          } ++ Kill ~> ch.ref
         }
       }
 

@@ -1,11 +1,12 @@
 package io.parapet
 
-import io.parapet.ProcessRef
 import io.parapet.journal.effect.FailureData
+
+import scala.concurrent.duration.FiniteDuration
 
 /** Exceptions raised by the parapet runtime when routing or process lifecycle invariants are violated.
   *
-  * These are surfaced through [[io.parapet.Event.Failure]] and (when unhandled) end up at the
+  * An `ask` returns the error to the process that called it. For every other send it goes to the
   * [[io.parapet.DeadLetterProcess]].
   */
 package object exceptions {
@@ -20,8 +21,7 @@ package object exceptions {
       new UnknownProcessException(s"process: '$ref' doesn't exist")
   }
 
-  /** Wraps a throwable raised inside a process's `handle` so it can be propagated as a [[io.parapet.Event.Failure]].
-    */
+  /** Wraps a throwable raised inside a process's `handle`. */
   case class EventHandlingException(message: String = "", cause: Throwable = null)
       extends RuntimeException(message, cause)
 
@@ -80,6 +80,25 @@ package object exceptions {
       exception
     }
   }
+
+  /** An `ask` that did not get the reply it expected. */
+  sealed class ChannelException(message: String, cause: Throwable = null) extends RuntimeException(message, cause)
+
+  /** Raised when the channel is stopped while a request is in flight. */
+  final case class ChannelInterruptedException(message: String, cause: Throwable = null)
+      extends ChannelException(message, cause)
+
+  /** Raised when a second request arrives before the previous one completes. */
+  final case class IllegalChannelStateException(message: String, cause: Throwable = null)
+      extends ChannelException(message, cause)
+
+  /** Raised when a request waits longer than the configured timeout. */
+  final case class ChannelTimeoutException(timeout: FiniteDuration, cause: Throwable = null)
+      extends ChannelException(s"channel request timed out after $timeout", cause)
+
+  /** Raised when the reply is not of the expected type, or comes from another process. */
+  final case class UnexpectedChannelResponseException(message: String, cause: Throwable = null)
+      extends ChannelException(message, cause)
 
   /** Raised when a process is used before its [[io.parapet.Process.init]] hook ran. */
   case class UninitializedProcessException(message: String) extends RuntimeException(message)

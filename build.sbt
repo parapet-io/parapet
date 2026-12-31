@@ -112,6 +112,7 @@ lazy val parapetPario = project
     ),
     schedulerStress := {
       sys.props.getOrElseUpdate("scheduler.stress.iterations", "0")
+      sys.props.getOrElseUpdate("scheduler.log.level", "DEBUG")
       (Test / testOnly).toTask(" io.parapet.tests.intg.pario.SchedulerStressSpec").value
     }
   )

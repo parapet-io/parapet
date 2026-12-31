@@ -9,6 +9,7 @@ import org.scalatest.flatspec.AnyFlatSpec
 import org.scalatest.matchers.should.Matchers._
 
 import java.util.concurrent.atomic.AtomicBoolean
+import scala.concurrent.duration.DurationInt
 
 abstract class ProcessLifecycleSpec[F[_]] extends AnyFlatSpec with IntegrationSpec[F] {
 
@@ -167,13 +168,84 @@ abstract class ProcessLifecycleSpec[F[_]] extends AnyFlatSpec with IntegrationSp
     }
 
     val init   = onStart(Seq(DataEvent(1), DataEvent(2), Stop) ~> process.ref)
-    val config = ParConfig.default.withDevMode.withWorkerCount(1)
+    val config = ParConfig.default.withWorkerCount(1)
 
     unsafeRun(eventStore.await(5, createApp(ct.pure(Seq(init, process)), config0 = config).run))
 
     eventStore.size shouldBe 5
     eventStore.get(process.ref) shouldBe Seq(Initialize, Start, DataEvent(1), DataEvent(2), Stop)
 
+  }
+
+  "Kill" should "deliver Stop event and remove process" in {
+    val killedRef: ProcessRef[Event] = ProcessRef("killed")
+    val eventStore                   = new EventStore[F, Event]
+
+    val first = new Process[F, Event] {
+      override val ref: ProcessRef[Event] = killedRef
+
+      override def handle: Receive = { case Stop => eval(eventStore.add(ref, Stop)) }
+    }
+    // It has the ref of the first one, so it can be registered only after the first one is removed.
+    val second = new Process[F, Event] {
+      override val ref: ProcessRef[Event] = killedRef
+
+      override def handle: Receive = { case event: DataEvent => eval(eventStore.add(ref, event)) }
+    }
+    val parent = new Process[F, Event] {
+      override def handle: Receive = { case Start =>
+        register(ref, first) ++ delay(100.millis) ++ Kill ~> killedRef ++
+          register(ref, second) ++ DataEvent(1) ~> killedRef
+      }
+    }
+
+    unsafeRun(eventStore.await(2, createApp(ct.pure(Seq(parent))).run))
+
+    eventStore.get(killedRef) shouldBe Seq(Stop, DataEvent(1))
+  }
+
+  Seq[(String, Event)]("Stop" -> Stop, "Kill" -> Kill).foreach { (name, stop) =>
+    name should "remove the children of the process too" in {
+      val childRef: ProcessRef[Event] = ProcessRef("child")
+      val eventStore                  = new EventStore[F, Event]
+
+      def child: Process[F, Event] = new Process[F, Event] {
+        override val ref: ProcessRef[Event] = childRef
+
+        override def handle: Receive = { case event: DataEvent => eval(eventStore.add(ref, event)) }
+      }
+      val stopped = new Process[F, Event] {
+        override def handle: Receive = { case Start => register(ref, child) }
+      }
+      // It registers a child with the same ref, so the first one must be gone.
+      val parent = new Process[F, Event] {
+        override def handle: Receive = { case Start =>
+          register(ref, stopped) ++ delay(100.millis) ++ stop ~> stopped.ref ++ delay(100.millis) ++
+            register(ref, child) ++ DataEvent(1) ~> childRef
+        }
+      }
+
+      unsafeRun(eventStore.await(1, createApp(ct.pure(Seq(parent))).run, timeout = 5.seconds))
+
+      eventStore.get(childRef) shouldBe Seq(DataEvent(1))
+    }
+  }
+
+  "Parent" should "be stopped when the Stop handler of its child throws an exception" in {
+    val eventStore = new EventStore[F, Event]
+    val child      = new Process[F, Event] {
+      override def handle: Receive = { case Stop => throw new RuntimeException("child") }
+    }
+    val parent = new Process[F, Event] {
+      override def handle: Receive = {
+        case Start => register(ref, child) ++ Stop ~> ref
+        case Stop  => eval(eventStore.add(ref, Stop))
+      }
+    }
+
+    unsafeRun(eventStore.await(1, createApp(ct.pure(Seq(parent))).run))
+
+    eventStore.get(parent.ref) shouldBe Seq(Stop)
   }
 
   //  todo revisit

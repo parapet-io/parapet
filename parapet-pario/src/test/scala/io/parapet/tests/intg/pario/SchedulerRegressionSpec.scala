@@ -12,7 +12,7 @@ import io.parapet.effect.{
   Parallel,
   TimerThreadPoolConfig
 }
-import io.parapet.runtime.{Context, DslInterpreter, EventTransformers, Scheduler, SchedulerRuntime}
+import io.parapet.runtime.{Context, DslInterpreter, EventTransformers, Orchestrator, Scheduler, SchedulerRuntime}
 import io.parapet.tests.intg.scheduler.{
   TaskSubmitter,
   TestEvent,
@@ -97,18 +97,19 @@ class SchedulerRegressionSpec extends AnyFunSuite:
     val tasks      = WorkDistributionStrategy.RoundRobin.createTasks(20, processes, numberOfSubmitters = 2)
     val config     = ParConfig(
       processBufferSize = -1,
-      schedulerConfig = SchedulerConfig(numberOfWorkers = 2),
-      devMode = true
+      schedulerConfig = SchedulerConfig(numberOfWorkers = 2)
     )
 
     val program =
       for
         context   <- Context[ParIO](config, EventTransformers.empty)
-        scheduler <- Scheduler[ParIO](config.schedulerConfig, context, DslInterpreter(context))
+        scheduler <- Scheduler[ParIO](config.schedulerConfig, context)
+        _         <- context.bind(DslInterpreter(context))
+        _         <- context.bind(new Orchestrator(context))
         _         <- context.bind(scheduler)
         fiber     <- summon[Effect[ParIO]].start(scheduler.start)
         _         <- context.registerAll(ProcessRef.SystemRef, processes.toList)
-        _         <- TaskSubmitter.submitAll(scheduler, tasks, numberOfSubmitters = 2)
+        _         <- TaskSubmitter.submitAll(context, tasks, numberOfSubmitters = 2)
         _         <- eventStore.await0(tasks.size, fiber, delay = 10.millis, timeout = 3.seconds)
       yield ()
 
